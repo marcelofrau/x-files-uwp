@@ -87,6 +87,7 @@ PDF, QR share). Cross-cutting: `Metadata/*` (MusicBrainz/Deezer + SQLite cache),
 | `docs/ASSETS-GUIDE.md` | Asset naming, directory structure, icon workflow |
 | `docs/ATTRIBUTIONS.md` | Third-party assets/fonts attributions |
 | `docs/tech-debts/` | Technical debt audit + remediation plan |
+| `docs/perf-and-quality/` | Performance & quality remediation plan (M1–M8 modules, specs, handoff checklist) |
 | `docs/DEPLOY-XBOX.md` | Developer Mode, Device Portal, sideload steps |
 | `docs/ROADMAP.md` | Implementation status + remaining backlog |
 | `docs/DECISIONS.md` | ADRs — why XAML, why SharpCompress, why SQLite, etc. |

@@ -29,7 +29,31 @@ or to a shared folder accessible from the Xbox browser.
 4. Go to **Apps** → **Add** → select the `.appxbundle` file.
 5. Install. The app appears in your Dev Mode app list.
 
-## 4. Deploy via xbHomebrewVault (Alternative)
+## 4. Automated CLI Deploy (Developers)
+
+For local dev loops, copy `.env.example` to `.env` (gitignored) and fill in your
+console's IP and Device Portal credentials (`XBOX_IP`, `XBOX_PORT`, `XBOX_USER`,
+`XBOX_PASS`).
+
+```powershell
+# Build Release|x64 and deploy MSIX + x64 dependencies via Device Portal (:11443)
+pwsh -NoProfile -File scripts/deploy-xbox.ps1 -Build
+
+# Debug build + automatically re-apply loopback exemption after install
+pwsh -NoProfile -File scripts/deploy-xbox.ps1 -Build -Configuration Debug -Liberate
+
+# Deploy the newest already-built package without rebuilding
+pwsh -NoProfile -File scripts/deploy-xbox.ps1
+
+# Inspect console status, installed version, RAM, and pull logs
+pwsh -NoProfile -File scripts/xbox.ps1 -Action status
+pwsh -NoProfile -File scripts/xbox.ps1 -Action logs -Lines 200
+pwsh -NoProfile -File scripts/xbox.ps1 -Action logs -Out logs/xbox-xfiles.log
+pwsh -NoProfile -File scripts/xbox.ps1 -Action stop
+pwsh -NoProfile -File scripts/xbox.ps1 -Action launch
+```
+
+## 5. Deploy via xbHomebrewVault (Alternative)
 
 If you have [xbHomebrewVault](https://github.com/vektorvamp xbHomebrewVault) or similar
 homebrew installer:
@@ -38,7 +62,7 @@ homebrew installer:
 2. On Xbox, open xbHomebrewVault → Install from USB.
 3. Select the package → Install.
 
-## 5. Required Capabilities
+## 6. Required Capabilities
 
 Already included in the manifest — no action needed:
 
@@ -52,7 +76,7 @@ Already included in the manifest — no action needed:
 These allow browsing external USB drives. Without them, the app can only see its own
 sandbox folder.
 
-## 6. Portal AppData Access
+## 7. Portal AppData Access
 
 To let X-Files reach the console's Device Portal (and browse other apps'
 `LocalAppData`), apply the loopback exemption after install and after reboot.
