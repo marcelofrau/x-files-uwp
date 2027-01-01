@@ -21,6 +21,9 @@ using Windows.UI.Xaml.Input;
 using Windows.UI.Xaml.Media;
 using Windows.UI.Xaml.Media.Animation;
 using Windows.UI.Xaml.Media.Imaging;
+using Windows.UI.Xaml.Hosting;
+using Windows.UI.Composition;
+using System.Numerics;
 using Windows.System;
 using Windows.System.Display;
 using XFiles.Audio;
@@ -36,9 +39,14 @@ namespace XFiles.Controls
 {
     public sealed partial class MillerColumnsPage
     {
+        private int _previewUiGen;
+        private bool _previewPanelsHidden;
+
         private async Task UpdatePreviewColumnAsync()
         {
+            int uiGen = ++_previewUiGen;
             HideAllPreviewPanels();
+            _previewPanelsHidden = false;
 
             // If the incoming preview is NOT audio/video media, the inline player
             // must stop — otherwise the AudioGraph keeps playing with no UI to stop it
@@ -134,6 +142,7 @@ namespace XFiles.Controls
                         {
                             string html = await BuildHighlightHtmlAsync(
                                 _navigator.Preview.PreviewTextContent ?? "", ext);
+                            if (uiGen != _previewUiGen) return;
                             _ = LoadHighlightHtml(html);
                             PreviewCodeView.Visibility = Visibility.Visible;
                         }
@@ -191,6 +200,7 @@ namespace XFiles.Controls
                                     _navigator.Preview.NetworkShareName,
                                     _navigator.Preview.NetworkPath,
                                     _navigator.Preview.Label ?? "track");
+                                if (uiGen != _previewUiGen) return;
                                 if (tempPath == null)
                                 {
                                     _ = AlertDialogControl.ShowAsync("Failed to download the chiptune file.", AlertType.Error);
@@ -271,6 +281,7 @@ namespace XFiles.Controls
                         PreviewStatus.Text = _navigator.Preview.PreviewFileType;
                         PreviewMediaPanel.Visibility = Visibility.Visible;
                         _previewNetworkPath = null;
+                        MediaPreview.ShowVideoPlaceholder();
                         _pendingMediaPath = videoPath;
                         _mediaLoadTimer.Stop();
                         _mediaLoadTimer.Start();
@@ -485,8 +496,10 @@ namespace XFiles.Controls
 
         private async Task PlayRemoteVideoInlineAsync()
         {
+            int uiGen = _previewUiGen;
             var p = _navigator.Preview;
             if (p == null) return;
+            MediaPreview.ShowVideoPlaceholder();
             Stream stream = null;
             try
             {
@@ -495,10 +508,15 @@ namespace XFiles.Controls
             catch (Exception ex)
             {
                 Log.Warn("PlayRemoteVideoInlineAsync: failed to open stream: {Error}", ex.Message);
-                PreviewStatus.Text = "Stream unavailable — try again";
+                if (uiGen == _previewUiGen) PreviewStatus.Text = "Stream unavailable — try again";
                 return;
             }
             if (stream == null) return;
+            if (uiGen != _previewUiGen)
+            {
+                try { stream.Dispose(); } catch { }
+                return;
+            }
             _previewNetworkLocationId = p.NetworkLocationId;
             _previewNetworkShare = p.NetworkShareName;
             _previewNetworkPath = p.NetworkPath;
@@ -513,6 +531,7 @@ namespace XFiles.Controls
 
         private async Task PlayRemoteAudioInlineAsync()
         {
+            int uiGen = _previewUiGen;
             var p = _navigator.Preview;
             if (p == null) return;
             Stream stream = null;
@@ -523,10 +542,15 @@ namespace XFiles.Controls
             catch (Exception ex)
             {
                 Log.Warn("PlayRemoteAudioInlineAsync: failed to open stream: {Error}", ex.Message);
-                PreviewStatus.Text = "Stream unavailable — try again";
+                if (uiGen == _previewUiGen) PreviewStatus.Text = "Stream unavailable — try again";
                 return;
             }
             if (stream == null) return;
+            if (uiGen != _previewUiGen)
+            {
+                try { stream.Dispose(); } catch { }
+                return;
+            }
             _previewNetworkLocationId = p.NetworkLocationId;
             _previewNetworkShare = p.NetworkShareName;
             _previewNetworkPath = p.NetworkPath;
@@ -544,6 +568,9 @@ namespace XFiles.Controls
         private void HideAllPreviewPanels()
         {
             _coverArtCts?.Cancel();
+            if (_previewPanelsHidden) return;
+            _previewPanelsHidden = true;
+
             PreviewList.Visibility = Visibility.Collapsed;
             PreviewTextScroll.Visibility = Visibility.Collapsed;
             PreviewCodeView.Visibility = Visibility.Collapsed;
@@ -565,6 +592,7 @@ namespace XFiles.Controls
         private void ShowFavoritesGuide()
         {
             HideAllPreviewPanels();
+            _previewPanelsHidden = false;
             PreviewHeader.Text = "";
             PreviewStatus.Text = "";
             FavoritesGuidePanel.Visibility = Visibility.Visible;
@@ -578,6 +606,7 @@ namespace XFiles.Controls
         private async Task ShowNetworkGuideAsync()
         {
             HideAllPreviewPanels();
+            _previewPanelsHidden = false;
             PreviewHeader.Text = "";
             PreviewStatus.Text = "";
             NetworkGuidePanel.Visibility = Visibility.Visible;
@@ -610,7 +639,9 @@ namespace XFiles.Controls
 
             if (selected.IsNetwork && selected.NetworkLocationId > 0)
             {
+                int uiGen = _previewUiGen;
                 var config = await NetworkServerManager.GetAsync((int)selected.NetworkLocationId);
+                if (uiGen != _previewUiGen) return;
                 if (config != null)
                 {
                     NetworkServerTitle.Text = NetworkUrl.DisplayName(config);
@@ -770,6 +801,19 @@ namespace XFiles.Controls
             }).ToList();
 
             listView.ItemsSource = vms;
+
+            if (highlightName != null)
+            {
+                int hlIdx = vms.FindIndex(v => v.IsHighlighted);
+                if (hlIdx >= 0)
+                {
+                    _ = Dispatcher.RunAsync(CoreDispatcherPriority.Low, () =>
+                    {
+                        if (listView.Items.Count > hlIdx)
+                            listView.ScrollIntoView(listView.Items[hlIdx]);
+                    });
+                }
+            }
         }
 
         private void BindCurrentList(ColumnState state)
@@ -803,8 +847,6 @@ namespace XFiles.Controls
                 IsDotDot = (e.Name == "..")
             }).ToList();
 
-            SlideColumn(_slideFromRight);
-
             CurrentList.ItemsSource = vms;
 
             Log.Dbg("BindCurrentList: state.SelectedIndex={StateIndex}, itemCount={Count}", state.SelectedIndex, vms.Count);
@@ -826,35 +868,70 @@ namespace XFiles.Controls
             CurrentList.Focus(FocusState.Programmatic);
         }
 
-        private void SlideColumn(bool fromRight)
+        private bool _columnCompositionInit;
+        private Compositor _columnCompositor;
+        private CubicBezierEasingFunction _columnEaseOut;
+
+        private void EnsureColumnComposition()
         {
-            double offset = 80;
-            double startX = fromRight ? offset : -offset;
-            ParentColumnSlide.X = startX;
-            CurrentColumnSlide.X = startX;
-            PreviewColumnSlide.X = startX;
+            if (_columnCompositionInit) return;
+            _columnCompositionInit = true;
 
-            var sb = new Windows.UI.Xaml.Media.Animation.Storyboard();
-            var dur = new Windows.UI.Xaml.Duration(TimeSpan.FromMilliseconds(180));
-            var ease = new Windows.UI.Xaml.Media.Animation.CubicEase
-            {
-                EasingMode = Windows.UI.Xaml.Media.Animation.EasingMode.EaseOut
-            };
+            ElementCompositionPreview.SetIsTranslationEnabled(ParentColumn, true);
+            ElementCompositionPreview.SetIsTranslationEnabled(CurrentColumn, true);
+            ElementCompositionPreview.SetIsTranslationEnabled(PreviewColumn, true);
 
-            foreach (var target in new[] { ParentColumnSlide, CurrentColumnSlide, PreviewColumnSlide })
+            var gridVisual = ElementCompositionPreview.GetElementVisual(ColumnsGrid);
+            _columnCompositor = gridVisual.Compositor;
+            gridVisual.Clip = _columnCompositor.CreateInsetClip();
+
+            // Snappy ease-out curve (fast launch, silky cushioned settle — matches Xbox/yazi feel)
+            _columnEaseOut = _columnCompositor.CreateCubicBezierEasingFunction(
+                new Vector2(0.16f, 1.0f),
+                new Vector2(0.30f, 1.0f));
+        }
+
+        /// <summary>
+        /// GPU-accelerated Windows.UI.Composition Miller-column slide animation.
+        /// Runs on the DWM Compositor thread at locked 60 FPS and starts on the exact
+        /// commit frame when the newly bound ListView items paint (zero frames lost to layout).
+        /// </summary>
+        private void SlideColumns(bool fromRight)
+        {
+            try
             {
-                var anim = new Windows.UI.Xaml.Media.Animation.DoubleAnimation
-                {
-                    To = 0,
-                    Duration = dur,
-                    EasingFunction = ease
-                };
-                Windows.UI.Xaml.Media.Animation.Storyboard.SetTarget(anim, target);
-                Windows.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(anim, "X");
-                sb.Children.Add(anim);
+                EnsureColumnComposition();
+                if (_columnCompositor == null) return;
+
+                float dir = fromRight ? 1f : -1f;
+                AnimateColumnVisual(ParentColumn, dir * 72f, 200, 0.55f, 140);
+                AnimateColumnVisual(CurrentColumn, dir * 118f, 220, 0.40f, 150);
+                AnimateColumnVisual(PreviewColumn, dir * 148f, 240, 0.25f, 175);
             }
+            catch (Exception ex)
+            {
+                Log.Warn("SlideColumns: composition animation failed: {Error}", ex.Message);
+            }
+        }
 
-            sb.Begin();
+        private void AnimateColumnVisual(UIElement element, float startX, int slideMs, float startOpacity, int fadeMs)
+        {
+            var visual = ElementCompositionPreview.GetElementVisual(element);
+
+            var slideAnim = _columnCompositor.CreateScalarKeyFrameAnimation();
+            slideAnim.InsertKeyFrame(0.0f, startX);
+            slideAnim.InsertKeyFrame(1.0f, 0.0f, _columnEaseOut);
+            slideAnim.Duration = TimeSpan.FromMilliseconds(slideMs);
+            visual.StartAnimation("Translation.X", slideAnim);
+
+            if (!_isMediaPlayerActive)
+            {
+                var fadeAnim = _columnCompositor.CreateScalarKeyFrameAnimation();
+                fadeAnim.InsertKeyFrame(0.0f, startOpacity);
+                fadeAnim.InsertKeyFrame(1.0f, 1.0f, _columnEaseOut);
+                fadeAnim.Duration = TimeSpan.FromMilliseconds(fadeMs);
+                visual.StartAnimation("Opacity", fadeAnim);
+            }
         }
 
         private void CurrentList_KeyDown(object sender, KeyRoutedEventArgs e)
@@ -906,16 +983,18 @@ namespace XFiles.Controls
                         {
                             // Instant loading feedback — clear stale preview immediately
                             HideAllPreviewPanels();
-                            PreviewHeader.Text = selected?.Name ?? "";
-                            PreviewStatus.Text = "Loading...";
+                            string headerName = selected?.Name ?? "";
+                            if (PreviewHeader.Text != headerName) PreviewHeader.Text = headerName;
+                            if (PreviewStatus.Text != "Loading...") PreviewStatus.Text = "Loading...";
                         }
                     }
 
-                    // Debounce preview update — skip if scrolling rapidly. Portal columns
-                    // cost a REST round-trip per preview, so give them a longer window.
-                    bool isPortal = _navigator.Current.IsPortal;
-                    _previewDebounceTimer.Interval = TimeSpan.FromMilliseconds(
-                        isPortal ? PortalPreviewDebounceMs : PreviewDebounceMs);
+                    // Debounce preview update — must stay cleanly above D-pad repeat (68ms)
+                    // so rapid scrolling never fires wasted disk/network round-trips mid-scroll.
+                    int debounceMs = _navigator.Current.IsPortal
+                        ? PortalPreviewDebounceMs
+                        : (_navigator.Current.IsNetwork ? NetworkPreviewDebounceMs : PreviewDebounceMs);
+                    _previewDebounceTimer.Interval = TimeSpan.FromMilliseconds(debounceMs);
                     _previewDebounceTimer.Stop();
                     _previewDebounceTimer.Start();
                 }
@@ -1001,37 +1080,38 @@ namespace XFiles.Controls
             FooterALabel.Text = label;
         }
 
+        private void SetFooterLabels(string aLabel, string xLabel)
+        {
+            if (FooterALabel.Text != aLabel) UpdateFooterALabel(aLabel);
+            if (FooterXLabel.Text != xLabel) FooterXLabel.Text = xLabel;
+        }
+
         private void UpdateFooterALabelFromSelection()
         {
             var selected = CurrentList.SelectedItem as EntryViewModel;
             if (selected == null || FileActionSheetControl.IsOpen)
             {
-                UpdateFooterALabel("Enter");
-                FooterXLabel.Text = "Refresh";
+                SetFooterLabels("Enter", "Refresh");
                 return;
             }
             if (selected.IsDirectory || selected.IsArchive)
             {
-                UpdateFooterALabel("Open");
-                FooterXLabel.Text = "Refresh";
+                SetFooterLabels("Open", "Refresh");
                 return;
             }
             string ext = System.IO.Path.GetExtension(selected.Name);
             if (FilePreviewService.IsImageFile(ext) && !FilePreviewService.IsSvgFile(ext)
                 || FilePreviewService.IsPdfFile(ext))
             {
-                UpdateFooterALabel("Open");
-                FooterXLabel.Text = "Refresh";
+                SetFooterLabels("Open", "Refresh");
                 return;
             }
             if (FilePreviewService.IsMediaFile(ext))
             {
-                UpdateFooterALabel("Play");
-                FooterXLabel.Text = "Fullscreen";
+                SetFooterLabels("Play", "Fullscreen");
                 return;
             }
-            UpdateFooterALabel("Menu");
-            FooterXLabel.Text = "Refresh";
+            SetFooterLabels("Menu", "Refresh");
         }
 
         private void UpdateClipboardIndicator()

@@ -38,7 +38,10 @@ namespace XFiles.Controls
     {
         private readonly ColumnNavigator _navigator = new ColumnNavigator();
         private bool _updating;
-        private bool _slideFromRight;
+        // Pending column slide direction for next UpdateUIAsync: +1 = drill-in (from right),
+        // -1 = drill-out (from left), 0 = no slide (initial load / refresh).
+        private int _pendingColumnSlide;
+        private bool _hasRenderedColumnsOnce;
         private bool _isBatchMode;
         public bool IsBatchMode
         {
@@ -70,12 +73,16 @@ namespace XFiles.Controls
             {
                 if (VideoFullScreenPanel.Visibility == Visibility.Visible)
                 {
-                    var total = FsVideoSession.NaturalDuration;
-                    if (total.TotalSeconds > 0)
+                    var fsSession = FsVideoSession;
+                    if (fsSession != null)
                     {
-                        var current = FsVideoSession.Position;
-                        FSProgress.Value = Math.Max(0, Math.Min(100, (current.TotalSeconds / total.TotalSeconds) * 100));
-                        FSTimeText.Text = $"{Formatting.FormatFsTime(current)} / {Formatting.FormatFsTime(total)}";
+                        var total = fsSession.NaturalDuration;
+                        if (total.TotalSeconds > 0)
+                        {
+                            var current = fsSession.Position;
+                            FSProgress.Value = Math.Max(0, Math.Min(100, (current.TotalSeconds / total.TotalSeconds) * 100));
+                            FSTimeText.Text = $"{Formatting.FormatFsTime(current)} / {Formatting.FormatFsTime(total)}";
+                        }
                     }
                 }
                 else if (AudioFullScreenPanel.Visibility == Visibility.Visible && AudioLevelService.Instance.IsFileLoaded)
@@ -115,7 +122,7 @@ namespace XFiles.Controls
             _fullscreenProgressTimer.Tick += OnFullscreenProgressTick;
             _fsHideTimer.Tick += OnFsHideTimerTick;
 
-            _mediaLoadTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            _mediaLoadTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
             _mediaLoadTimer.Tick += OnMediaLoadTimerTick;
 
             _previewDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(PreviewDebounceMs) };
@@ -177,7 +184,8 @@ namespace XFiles.Controls
         // Portal columns use a longer window: every preview fires a REST call against
         // the Dev Portal, so skip navigation spikes instead of paying for them.
         private DispatcherTimer _previewDebounceTimer;
-        private const int PreviewDebounceMs = 90;
+        private const int PreviewDebounceMs = 150;
+        private const int NetworkPreviewDebounceMs = 260;
         private const int PortalPreviewDebounceMs = 500;
 
         private long _overlayClosedTick;
@@ -331,9 +339,11 @@ namespace XFiles.Controls
             };
             PortalSetupDialogControl.Connected += () =>
             {
+                MarkCurrentRelaySessionAnnounced();
                 Log.Info("PortalSetupDialog: connected → auto drill-in to portal");
                 _ = DrillIntoPortalAfterConnectAsync();
             };
+            _navigator.PortalRelayNoticeIntercept = TryInterceptFirstRelayDrillIn;
             PortalCredentialsDialogControl.OnClosed = markOverlayClosed;
             NetworkLocationDialogControl.OnClosed = markOverlayClosed;
             HostKeyDialogControl.OnClosed = markOverlayClosed;
@@ -414,11 +424,45 @@ namespace XFiles.Controls
             catch (Exception ex) { Log.Err("OnPreviewChanged: {Ex}", ex); }
         }
 
+        private void RunOnUi(Action action)
+        {
+            if (Dispatcher.HasThreadAccess)
+                action();
+            else
+                _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () => action());
+        }
+
+        private DispatcherTimer _loadingSpinnerTimer;
+
         private void OnLoadingChanged(bool isLoading)
         {
             Log.Verb("Loading state: {IsLoading}", isLoading);
-            CurrentLoading.Visibility = isLoading ? Visibility.Visible : Visibility.Collapsed;
-            CurrentList.Opacity = isLoading ? 0.4 : 1.0;
+            RunOnUi(() =>
+            {
+                if (isLoading)
+                {
+                    // Delay the spinner/dim by 120ms so fast local scans (<120ms)
+                    // never flash the loading ring or dim the list unnecessarily.
+                    if (_loadingSpinnerTimer == null)
+                    {
+                        _loadingSpinnerTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+                        _loadingSpinnerTimer.Tick += (s, e) =>
+                        {
+                            _loadingSpinnerTimer.Stop();
+                            CurrentLoading.Visibility = Visibility.Visible;
+                            CurrentList.Opacity = 0.4;
+                        };
+                    }
+                    _loadingSpinnerTimer.Stop();
+                    _loadingSpinnerTimer.Start();
+                }
+                else
+                {
+                    _loadingSpinnerTimer?.Stop();
+                    CurrentLoading.Visibility = Visibility.Collapsed;
+                    CurrentList.Opacity = 1.0;
+                }
+            });
         }
 
         private bool _showingCacheProgress;
@@ -426,48 +470,78 @@ namespace XFiles.Controls
         private void OnPreviewLoadingChanged(bool isLoading)
         {
             Log.Verb("Preview loading state: {IsLoading}", isLoading);
-            if (isLoading)
+            RunOnUi(() =>
             {
-                // Clear any previously-rendered content/card so the spinner never
-                // overlaps it — e.g. the archive "Press A to browse" card lingering
-                // behind the loading ring while a large archive downloads to cache.
-                HideAllPreviewPanels();
-            }
-            PreviewLoading.Visibility = isLoading ? Visibility.Visible : Visibility.Collapsed;
-            PreviewList.Opacity = isLoading ? 0.4 : 1.0;
-            if (!isLoading)
-            {
-                PreviewLoadingCaption.Text = "Loading preview…";
-                _showingCacheProgress = false;
-            }
+                if (isLoading)
+                {
+                    // Clear any previously-rendered content/card so the spinner never
+                    // overlaps it — e.g. the archive "Press A to browse" card lingering
+                    // behind the loading ring while a large archive downloads to cache.
+                    HideAllPreviewPanels();
+                }
+                PreviewLoading.Visibility = isLoading ? Visibility.Visible : Visibility.Collapsed;
+                PreviewList.Opacity = isLoading ? 0.4 : 1.0;
+                if (!isLoading)
+                {
+                    PreviewLoadingCaption.Text = "Loading preview…";
+                    _showingCacheProgress = false;
+                }
+            });
         }
 
         private void OnNetworkCacheProgressed(double fraction)
         {
             int pct = (int)(Math.Clamp(fraction, 0, 1) * 100);
-            if (!_showingCacheProgress)
+            RunOnUi(() =>
             {
-                // First progress tick: hide the hover "Press A to browse archive
-                // contents." card so the download percentages never overlap it — that
-                // instruction is meaningless while the file is still downloading.
-                _showingCacheProgress = true;
-                HideAllPreviewPanels();
-            }
-            PreviewLoadingCaption.Text = $"Downloading archive… {pct}%";
+                if (!_showingCacheProgress)
+                {
+                    // First progress tick: hide the hover "Press A to browse archive
+                    // contents." card so the download percentages never overlap it — that
+                    // instruction is meaningless while the file is still downloading.
+                    _showingCacheProgress = true;
+                    HideAllPreviewPanels();
+                }
+                PreviewLoadingCaption.Text = $"Downloading archive… {pct}%";
+            });
         }
 
         private void OnError(string message)
         {
             Log.Err("MillerColumnsPage error: {Message}", args: message);
-            CurrentStatus.Text = $"ERROR: {message}";
+            RunOnUi(() => CurrentStatus.Text = $"ERROR: {message}");
+        }
+
+        private string _announcedRelaySessionKey;
+
+        private static string GetCurrentRelaySessionKey()
+        {
+            var r = DevicePortalService.ActiveRelay;
+            if (!DevicePortalService.IsUsingRelay || r == null) return null;
+            return (r.RelayUrl ?? "") + "|" + (r.Token ?? "");
+        }
+
+        private void MarkCurrentRelaySessionAnnounced()
+        {
+            string key = GetCurrentRelaySessionKey();
+            if (!string.IsNullOrEmpty(key))
+                _announcedRelaySessionKey = key;
+        }
+
+        private bool TryInterceptFirstRelayDrillIn()
+        {
+            string key = GetCurrentRelaySessionKey();
+            if (string.IsNullOrEmpty(key) || string.Equals(_announcedRelaySessionKey, key, StringComparison.Ordinal))
+                return false;
+            _announcedRelaySessionKey = key;
+            PortalSetupDialogControl.ShowRelayNotice();
+            return true;
         }
 
         private void OnPortalSetupRequired()
         {
-            Log.Info("Portal setup required — showing setup dialog");
+            Log.Info("Portal setup / discovery required — opening portal connection flow");
             string status = DevicePortalService.ProbeStatus;
-            if (status == "not run" && DevicePortalService.HasCredentials)
-                status = "Portal not reached — check loopback exemption and re-probe.";
             PortalSetupDialogControl.Show(status);
         }
 
@@ -518,10 +592,10 @@ namespace XFiles.Controls
             await HandleDownloadFromUrlAsync(null);
         }
 
-        private async void OnNetworkError(NetworkOperationReason reason, string message)
+        private void OnNetworkError(NetworkOperationReason reason, string message)
         {
             Log.Warn("MillerColumnsPage: network error {Reason}: {Message}", reason, message);
-            _ = AlertDialogControl.ShowAsync(message, AlertType.Error);
+            RunOnUi(() => _ = AlertDialogControl.ShowAsync(message, AlertType.Error));
         }
 
         private async void OnArchiveDrillInUnavailable(FileEntry entry)
@@ -685,9 +759,14 @@ namespace XFiles.Controls
 
                 // Current column
                 CurrentHeader.Text = _navigator.Current?.Label ?? "(Drives)";
-                PortalBanner.Visibility = (_navigator.Current != null && _navigator.Current.IsPortal)
-                    ? Visibility.Visible
-                    : Visibility.Collapsed;
+                bool inPortal = _navigator.Current != null && _navigator.Current.IsPortal;
+                PortalBanner.Visibility = inPortal ? Visibility.Visible : Visibility.Collapsed;
+                if (inPortal)
+                {
+                    PortalBannerText.Text = DevicePortalService.IsUsingRelay
+                        ? $"XB Homebrew Vault Relay ({DevicePortalService.RelayHostLabel}) — User Folders routed over LAN (no loopback exemption needed)"
+                        : "Web portal access — files load via the Xbox Dev Portal, slower/limited vs local drives";
+                }
                 if (_navigator.Current != null)
                 {
                     BindCurrentList(_navigator.Current);
@@ -699,8 +778,20 @@ namespace XFiles.Controls
                 int selectedIndex = CurrentList.SelectedIndex >= 0 ? CurrentList.SelectedIndex + 1 : 0;
                 FooterItemCount.Text = totalCount > 0 ? $"{selectedIndex}/{totalCount}" : "";
 
-                // Preview column
-                await UpdatePreviewColumnAsync();
+                // Capture & consume pending slide direction BEFORE awaiting async preview work
+                // so the GPU Composition animation commits on the exact same frame as the bound lists.
+                int slideDir = _pendingColumnSlide;
+                _pendingColumnSlide = 0;
+
+                var previewTask = UpdatePreviewColumnAsync();
+
+                if (_hasRenderedColumnsOnce && slideDir != 0)
+                {
+                    SlideColumns(slideDir > 0);
+                }
+                _hasRenderedColumnsOnce = true;
+
+                await previewTask;
             }
             finally
             {

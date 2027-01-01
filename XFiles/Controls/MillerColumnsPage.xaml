@@ -153,7 +153,7 @@
         </Grid>
 
         <!-- ═══ COLUMNS ═══ -->
-        <Grid Grid.Row="1">
+        <Grid x:Name="ColumnsGrid" Grid.Row="1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="25*" />
                 <ColumnDefinition Width="35*" />
@@ -314,6 +314,7 @@
                            Width="14" Height="14" Margin="12,0,8,0"
                            VerticalAlignment="Center" />
                     <TextBlock Grid.Column="1"
+                               x:Name="PortalBannerText"
                                Text="Web portal access — files load via the Xbox Dev Portal, slower/limited vs local drives"
                                Foreground="#D0B060"
                                FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
@@ -1414,7 +1415,7 @@
                                      Visibility="Collapsed" />
 
             <!-- Transport controls -->
-            <Grid Grid.Row="1" Background="#CC1A1D23" Padding="16,10">
+            <Grid Grid.Row="1" Background="#CC1A1D23" Padding="16,8,16,28">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
@@ -1481,7 +1482,15 @@
                                FontSize="12" Margin="0,2,0,0"
                                Foreground="#99FFFFFF" VerticalAlignment="Center" />
                 </StackPanel>
-                <StackPanel Orientation="Horizontal">
+                <StackPanel Orientation="Horizontal" Margin="0,0,14,0">
+                    <Image Source="ms-appx:///Assets/GamepadButtons/abxy/x.png"
+                           Width="16" Height="16" Margin="0,0,4,0" VerticalAlignment="Center" />
+                    <TextBlock Text="Embed"
+                               FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
+                               FontSize="12" Margin="0,2,0,0"
+                               Foreground="#99FFFFFF" VerticalAlignment="Center" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,0,14,0">
                     <Image Source="ms-appx:///Assets/GamepadButtons/abxy/b.png"
                            Width="16" Height="16" Margin="0,0,4,0" VerticalAlignment="Center" />
                     <TextBlock Text="Close"
@@ -1549,58 +1558,120 @@
                        TextAlignment="Center"
                        Visibility="Collapsed" />
 
-            <!-- Visualizer picker overlay (hold Select to open) -->
+            <!-- Visualizer picker overlay (hold View/Select to open) -->
             <Grid x:Name="FsVisualizerPicker" Grid.Row="0" Grid.RowSpan="3"
                   Background="#CC0D1117" Visibility="Collapsed">
                 <Border HorizontalAlignment="Center" VerticalAlignment="Center"
-                        Background="#1A1D23" BorderBrush="#2A2D33" BorderThickness="1"
-                        CornerRadius="8" Padding="0,12" MinWidth="340" MaxHeight="520">
+                        Background="#171A20" BorderBrush="#2E333D" BorderThickness="1"
+                        CornerRadius="10" Padding="0,14,0,10" MinWidth="600" MaxWidth="700" MaxHeight="590">
                     <StackPanel>
-                        <TextBlock Text="SELECT VISUALIZER"
-                                   Foreground="#66FFFFFF"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="11" Padding="20,4,20,4" />
-                        <TextBlock x:Name="FsPickerCurrentLabel"
-                                   Foreground="{StaticResource XFilesAccentBrush}"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="13" Padding="20,0,20,8" />
-                        <Border Background="#252830" Height="1" Margin="12,0,12,4" />
+                        <!-- Header row -->
+                        <Grid Padding="20,2,20,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="SELECT VISUALIZER"
+                                       Foreground="#99FFFFFF"
+                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                                       FontSize="13" VerticalAlignment="Center" />
+                            <TextBlock x:Name="FsPickerCurrentLabel" Grid.Column="1"
+                                       Foreground="{StaticResource XFilesAccentBrush}"
+                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
+                                       FontSize="13" VerticalAlignment="Center" />
+                        </Grid>
+
+                        <!-- Category tabs (switch with LB/RB or D-pad Left/Right) -->
+                        <ItemsControl x:Name="FsPickerCategoryTabs" Margin="16,0,16,8">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <StackPanel Orientation="Horizontal" />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Background="{Binding PillBackground}"
+                                            BorderBrush="{Binding PillBorder}"
+                                            BorderThickness="1" CornerRadius="5"
+                                            Padding="10,4" Margin="0,0,6,0">
+                                        <TextBlock Text="{Binding DisplayText}"
+                                                   Foreground="{Binding TextBrush}"
+                                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                                                   FontSize="11" />
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+
+                        <Border Background="#262A33" Height="1" Margin="14,0,14,4" />
+
                         <ListView x:Name="FsVisualizerList"
                                   Style="{StaticResource RetroListViewStyle}"
                                   ItemContainerStyle="{StaticResource RetroListViewItemStyle}"
-                                  MaxHeight="340"
+                                  MaxHeight="390"
                                   ScrollViewer.VerticalScrollBarVisibility="Visible"
                                   ScrollViewer.VerticalScrollMode="Auto"
                                   SelectionMode="Single">
                             <ListView.ItemTemplate>
                                 <DataTemplate>
-                                    <Grid>
+                                    <Grid Padding="8,6,14,6">
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="22" />
                                             <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Grid.Column="0" Text="*"
-                                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                                                   FontSize="18" Margin="12,0,4,0"
-                                                   VerticalAlignment="Center"
+                                        <TextBlock Grid.Column="0" Text="●"
+                                                   Foreground="{StaticResource XFilesAccentBrush}"
+                                                   FontSize="12"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
                                                    Visibility="{Binding IsCurrent, Converter={StaticResource BoolToVisibilityConverter}}" />
-                                        <TextBlock Grid.Column="1" Text="{Binding Label}"
-                                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                                   FontSize="17" Padding="4,8,16,8" />
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Label}"
+                                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
+                                                       FontSize="16" />
+                                            <TextBlock Text="{Binding Subtitle}"
+                                                       Foreground="#80FFFFFF"
+                                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
+                                                       FontSize="11" Margin="0,1,0,0"
+                                                       TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                        <Border Grid.Column="2" Background="#22262F" CornerRadius="4"
+                                                Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center"
+                                                Visibility="{Binding ShowCategoryTag, Converter={StaticResource BoolToVisibilityConverter}}">
+                                            <TextBlock Text="{Binding Category}"
+                                                       Foreground="#99FFFFFF"
+                                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
+                                                       FontSize="10" />
+                                        </Border>
                                     </Grid>
                                 </DataTemplate>
                             </ListView.ItemTemplate>
                         </ListView>
-                        <Border Background="#252830" Height="1" Margin="12,4,12,0" />
+
+                        <Border Background="#262A33" Height="1" Margin="14,4,14,0" />
+
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Center"
-                                    Padding="0,10,0,4">
-                            <StackPanel Orientation="Horizontal" Margin="0,0,14,0">
+                                    Padding="0,10,0,2">
+                            <StackPanel Orientation="Horizontal" Margin="0,0,16,0">
+                                <Image Source="ms-appx:///Assets/GamepadButtons/lr/button_xbox_digital_bumper_light_1.png"
+                                       Width="20" Height="18" Margin="0,0,2,0"
+                                       VerticalAlignment="Center" />
+                                <Image Source="ms-appx:///Assets/GamepadButtons/lr/button_xbox_digital_bumper_light_2.png"
+                                       Width="20" Height="18" Margin="0,0,5,0"
+                                       VerticalAlignment="Center" />
+                                <TextBlock Text="Category"
+                                           FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
+                                           FontSize="12" Margin="0,2,0,0"
+                                           Foreground="{StaticResource XFilesTextMutedBrush}"
+                                           VerticalAlignment="Center" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,16,0">
                                 <Image Source="ms-appx:///Assets/GamepadButtons/abxy/a.png"
                                        Width="18" Height="18" Margin="0,0,4,0"
                                        VerticalAlignment="Center" />
                                 <TextBlock Text="Select"
                                            FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                           FontSize="12" Margin="0,3,0,0"
+                                           FontSize="12" Margin="0,2,0,0"
                                            Foreground="{StaticResource XFilesTextMutedBrush}"
                                            VerticalAlignment="Center" />
                             </StackPanel>
@@ -1609,7 +1680,7 @@
                                    VerticalAlignment="Center" />
                             <TextBlock Text="Back"
                                        FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                       FontSize="12" Margin="0,3,0,0"
+                                       FontSize="12" Margin="0,2,0,0"
                                        Foreground="{StaticResource XFilesTextMutedBrush}"
                                        VerticalAlignment="Center" />
                         </StackPanel>
@@ -1628,7 +1699,7 @@
             </Grid.RowDefinitions>
             <MediaPlayerElement x:Name="VideoFullScreenPlayer"
                           Grid.Row="0" Grid.RowSpan="2"
-                          AutoPlay="True"
+                          AutoPlay="False"
                           AreTransportControlsEnabled="False"
                           Stretch="Uniform"
                           HorizontalAlignment="Stretch"
@@ -1649,11 +1720,41 @@
                                Foreground="{StaticResource XFilesAccentBrush}" />
                 </StackPanel>
             </Border>
-            <!-- Button legend (floating over bottom, below seekbar) -->
-            <StackPanel x:Name="FSLegendText" Grid.Row="0" Grid.RowSpan="2"
+            <!-- Transport controls bar + button legend on top (never hidden behind bar) -->
+            <Grid x:Name="FSControlsBar" Grid.Row="1" Background="#CC1A1D23" Padding="16,8,16,28">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Button x:Name="BtnFSPlayPause" Grid.Column="0"
+                        IsTabStop="False" IsHitTestVisible="False"
+                        Background="Transparent" BorderThickness="0"
+                        Padding="8,4">
+                    <FontIcon x:Name="FSPlayPauseIcon" Glyph="&#xE768;" FontSize="22"
+                              Foreground="{StaticResource XFilesForegroundBrush}" />
+                </Button>
+                <ProgressBar x:Name="FSProgress" Grid.Column="1"
+                             Height="8" Minimum="0" Maximum="100" Margin="12,0"
+                             IsTabStop="False" IsHitTestVisible="False"
+                             Foreground="{StaticResource XFilesAccentBrush}"
+                             Background="#2A2D33" />
+                <TextBlock x:Name="FSTimeText" Grid.Column="2"
+                           FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
+                           FontSize="12" Margin="12,0,0,0"
+                           Foreground="{StaticResource XFilesTextMutedBrush}"
+                           VerticalAlignment="Center" Text="0:00 / 0:00" />
+                <TextBlock x:Name="FSVolumeText" Grid.Column="3"
+                           FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
+                           FontSize="12" Margin="12,0,0,0"
+                           Foreground="{StaticResource XFilesTextMutedBrush}"
+                           VerticalAlignment="Center" Text="Vol 100%" />
+            </Grid>
+            <StackPanel x:Name="FSLegendText" Grid.Row="1"
                         Orientation="Horizontal"
                         HorizontalAlignment="Center" VerticalAlignment="Bottom"
-                        Margin="0,0,0,4">
+                        Margin="0,0,0,6">
                 <StackPanel Orientation="Horizontal" Margin="0,0,14,0">
                     <Image Source="ms-appx:///Assets/GamepadButtons/abxy/b.png"
                            Width="16" Height="16" Margin="0,0,4,0" VerticalAlignment="Center" />
@@ -1694,6 +1795,14 @@
                                FontSize="12" Margin="0,2,0,0"
                                Foreground="#99FFFFFF" VerticalAlignment="Center" />
                 </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,0,14,0">
+                    <Image Source="ms-appx:///Assets/GamepadButtons/abxy/x.png"
+                           Width="16" Height="16" Margin="0,0,4,0" VerticalAlignment="Center" />
+                    <TextBlock Text="Embed"
+                               FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
+                               FontSize="12" Margin="0,2,0,0"
+                               Foreground="#99FFFFFF" VerticalAlignment="Center" />
+                </StackPanel>
                 <StackPanel Orientation="Horizontal">
                     <Image Source="ms-appx:///Assets/GamepadButtons/system/xboxl_view.png"
                            Width="16" Height="16" Margin="0,0,4,0" VerticalAlignment="Center" />
@@ -1703,36 +1812,6 @@
                                Foreground="#99FFFFFF" VerticalAlignment="Center" />
                 </StackPanel>
             </StackPanel>
-            <Grid x:Name="FSControlsBar" Grid.Row="1" Background="#CC1A1D23" Padding="12,8">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <Button x:Name="BtnFSPlayPause" Grid.Column="0"
-                        IsTabStop="False" IsHitTestVisible="False"
-                        Background="Transparent" BorderThickness="0"
-                        Padding="8,4">
-                    <FontIcon x:Name="FSPlayPauseIcon" Glyph="&#xE768;" FontSize="22"
-                              Foreground="{StaticResource XFilesForegroundBrush}" />
-                </Button>
-                <ProgressBar x:Name="FSProgress" Grid.Column="1"
-                             Height="8" Minimum="0" Maximum="100" Margin="12,0"
-                             IsTabStop="False" IsHitTestVisible="False"
-                             Foreground="{StaticResource XFilesAccentBrush}"
-                             Background="#2A2D33" />
-                <TextBlock x:Name="FSTimeText" Grid.Column="2"
-                           FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                           FontSize="12" Margin="12,0,0,0"
-                           Foreground="{StaticResource XFilesTextMutedBrush}"
-                           VerticalAlignment="Center" Text="0:00 / 0:00" />
-                <TextBlock x:Name="FSVolumeText" Grid.Column="3"
-                           FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                           FontSize="12" Margin="12,0,0,0"
-                           Foreground="{StaticResource XFilesTextMutedBrush}"
-                           VerticalAlignment="Center" Text="Vol 100%" />
-            </Grid>
         </Grid>
 
         <!-- Start menu -->

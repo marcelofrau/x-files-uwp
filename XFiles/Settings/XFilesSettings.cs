@@ -109,6 +109,12 @@ namespace XFiles.Settings
         public static async Task SetMediaVolumeAsync(int value)
             => await SetIntAsync("MediaVolume", value);
 
+        public static async Task<string> GetLastVisualizerAsync()
+            => await GetStringAsync("LastVisualizer", "Default");
+
+        public static async Task SetLastVisualizerAsync(string modeName)
+            => await SetStringAsync("LastVisualizer", modeName ?? "Default");
+
         // Hide empty/inaccessible drives (root/drive scan). Cached statically so
         // the sync DirectoryScanner can read it without touching SQLite; the cache
         // is seeded at startup and kept current by the async getter/setter.

@@ -19,13 +19,15 @@ namespace XFiles.Audio
         public const int BandCount = 26;
         public const int FftSize = 2048;
         public int QuantumSkipN { get; set; } = 1; // process every Nth quantum callback
-        private const long NoGcRegionSize = 128 * 1024 * 1024L;
 
         private AudioGraph _graph;
         private AudioFileInputNode _fileInputNode;
         private MediaSourceAudioInputNode _mediaSourceNode;
         private AudioDeviceOutputNode _deviceOutputNode;
         private AudioFrameOutputNode _frameOutputNode;
+        private FileStream _activeFileStream;
+        private IRandomAccessStream _activeRandomStream;
+        private MediaSource _activeMediaSource;
         private int _channels;
         private int _sampleRate;
 
@@ -54,9 +56,12 @@ namespace XFiles.Audio
         private const float BeatEnergySmoothing = 0.05f;
 
         // Background FFT worker — keeps heavy work off the AudioGraph quantum thread
-        private float[] _frameCopyBuffer = new float[FftSize];
-        private int _frameCopyCount;
+        private readonly object _frameSwapLock = new object();
+        private float[] _frameWriteBuffer = new float[FftSize];
+        private float[] _frameReadBuffer = new float[FftSize];
+        private int _frameWriteCount;
         private volatile bool _frameReady;
+        private volatile bool _fftRunning;
         private Thread _fftWorker;
         private ManualResetEventSlim _fftSignal = new ManualResetEventSlim(false);
 #else
@@ -66,7 +71,6 @@ namespace XFiles.Audio
 
         private bool _isAnalyzing;
         private int _isProcessing;
-        private bool _gcRegionActive;
         private int _quantumSkipCount;
 
         private CancellationTokenSource _swapCts;
@@ -117,9 +121,10 @@ namespace XFiles.Audio
         {
             get
             {
-                if (_mediaSourceNode != null)
-                    return _mediaSourceNode.Position;
-                return _fileInputNode?.Position ?? TimeSpan.Zero;
+                var ms = _mediaSourceNode;
+                if (ms != null) return ms.Position;
+                var fn = _fileInputNode;
+                return fn?.Position ?? TimeSpan.Zero;
             }
         }
 
@@ -127,9 +132,10 @@ namespace XFiles.Audio
         {
             get
             {
-                if (_mediaSourceNode != null)
-                    return _mediaSourceNode.Duration;
-                return _fileInputNode?.Duration ?? TimeSpan.Zero;
+                var ms = _mediaSourceNode;
+                if (ms != null) return ms.Duration;
+                var fn = _fileInputNode;
+                return fn?.Duration ?? TimeSpan.Zero;
             }
         }
 
@@ -204,37 +210,61 @@ namespace XFiles.Audio
 
         private async Task LoadRemoteStreamCore(Windows.Storage.Streams.IRandomAccessStream stream, string mimeType, bool autoPlay)
         {
-            if (_isGraphRunning)
-                Stop();
+            if (_isGraphRunning || _graph != null)
+                StopCore();
             int gen = _loadGeneration;
             _currentFilePath = "(network stream)";
             Log.Info("AudioLevelService: playing remote stream mime={Mime} autoPlay={AutoPlay} gen={Gen}", mimeType, autoPlay, gen);
 
+            MediaSource mediaSource = null;
             try
             {
                 Log.Dbg("AudioLevelService: MediaSource.CreateFromStream start (offloaded to thread pool)");
-                var mediaSource = await Task.Run(() => MediaSource.CreateFromStream(stream, mimeType));
+                mediaSource = await Task.Run(() => MediaSource.CreateFromStream(stream, mimeType));
                 Log.Dbg("AudioLevelService: MediaSource.CreateFromStream done");
 
-                if (_loadGeneration != gen) { Log.Dbg("AudioLevelService: gen changed after CreateFromStream ({Old}→{New}), aborting", gen, _loadGeneration); try { stream.Dispose(); } catch { } return; }
+                if (_loadGeneration != gen)
+                {
+                    Log.Dbg("AudioLevelService: gen changed after CreateFromStream ({Old}→{New}), aborting", gen, _loadGeneration);
+                    try { mediaSource?.Dispose(); } catch { }
+                    try { stream.Dispose(); } catch { }
+                    return;
+                }
                 Log.Dbg("AudioLevelService: CreateGraphCommon start");
                 await CreateGraphCommon(true);
                 Log.Dbg("AudioLevelService: CreateGraphCommon done");
 
-                if (_loadGeneration != gen) { Log.Dbg("AudioLevelService: gen changed after CreateGraph ({Old}→{New}), aborting", gen, _loadGeneration); try { stream.Dispose(); } catch { } return; }
+                if (_loadGeneration != gen)
+                {
+                    Log.Dbg("AudioLevelService: gen changed after CreateGraph ({Old}→{New}), aborting", gen, _loadGeneration);
+                    try { mediaSource?.Dispose(); } catch { }
+                    try { stream.Dispose(); } catch { }
+                    StopCore();
+                    return;
+                }
                 Log.Dbg("AudioLevelService: CreateMediaSourceAudioInputNode start");
                 var nodeResult = await _graph.CreateMediaSourceAudioInputNodeAsync(mediaSource);
                 Log.Dbg("AudioLevelService: CreateMediaSourceAudioInputNode done status={Status}", nodeResult.Status);
                 if (nodeResult.Status != MediaSourceAudioInputNodeCreationStatus.Success)
                 {
                     Log.Warn("AudioLevelService: remote MediaSourceAudioInputNode failed: {Status}", nodeResult.Status);
+                    try { mediaSource?.Dispose(); } catch { }
                     try { stream.Dispose(); } catch { }
                     MediaFailed?.Invoke(this, EventArgs.Empty);
-                    Stop();
+                    StopCore();
                     return;
                 }
 
-                if (_loadGeneration != gen) { try { stream.Dispose(); } catch { } return; }
+                if (_loadGeneration != gen)
+                {
+                    try { nodeResult.Node?.Dispose(); } catch { }
+                    try { mediaSource?.Dispose(); } catch { }
+                    try { stream.Dispose(); } catch { }
+                    StopCore();
+                    return;
+                }
+                _activeMediaSource = mediaSource;
+                _activeRandomStream = stream;
                 _mediaSourceNode = nodeResult.Node;
                 _mediaSourceNode.AddOutgoingConnection(_deviceOutputNode);
                 _mediaSourceNode.AddOutgoingConnection(_frameOutputNode);
@@ -268,9 +298,12 @@ namespace XFiles.Audio
             catch (Exception ex)
             {
                 Log.Warn("AudioLevelService: PlayRemoteStream failed", ex);
-                try { stream.Dispose(); } catch { }
+                if (!ReferenceEquals(_activeMediaSource, mediaSource))
+                    try { mediaSource?.Dispose(); } catch { }
+                if (!ReferenceEquals(_activeRandomStream, stream))
+                    try { stream.Dispose(); } catch { }
                 MediaFailed?.Invoke(this, EventArgs.Empty);
-                Stop();
+                StopCore();
             }
         }
 
@@ -452,17 +485,6 @@ namespace XFiles.Audio
 
                 _isAnalyzing = true;
                 Log.Info("AudioLevelService: IsAnalyzing=true (LoadViaStorageFile)");
-                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-                try { if (GC.TryStartNoGCRegion(NoGcRegionSize)) _gcRegionActive = true; } catch { }
-                if (_gcRegionActive)
-                {
-                    long netAlloc = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
-                    int tid = Environment.CurrentManagedThreadId;
-#if AUDIO_LEVEL_DEBUG
-                    Log.Verb("AudioLevelService[TID={Tid}]: NoGCRegion started, size={Size}MB setupAlloc={Setup}KB totalMem={Total}KB",
-                        tid, NoGcRegionSize / (1024 * 1024), netAlloc / 1024, GC.GetTotalMemory(false) / 1024);
-#endif
-                }
                 _graph.Start();
                 _isGraphRunning = true;
                 StartDriftMonitor();
@@ -472,27 +494,30 @@ namespace XFiles.Audio
             {
                 Log.Warn("AudioLevelService: LoadViaStorageFile failed", ex);
                 MediaFailed?.Invoke(this, EventArgs.Empty);
-                Stop();
+                StopCore();
             }
         }
 
         private async Task LoadViaStream(string filePath, bool createDeviceOutput, string mimeType = "audio/mpeg")
         {
+            FileStream fileStream = null;
+            IRandomAccessStream stream = null;
+            MediaSource mediaSource = null;
             try
             {
                 // A streaming chiptune render may still be writing "{path}.tmp" — open
                 // whichever exists (the renderer renames .tmp -> final on completion).
                 filePath = XFiles.Audio.RetroAudioPlayer.ResolveChiptuneWavPath(filePath);
-                var fileStream = new FileStream(filePath,
+                fileStream = new FileStream(filePath,
                     FileMode.Open, FileAccess.Read,
                     FileShare.Read | FileShare.Write | FileShare.Delete,
                     bufferSize: 1048576, useAsync: true);
 
-                var stream = fileStream.AsRandomAccessStream();
-                var mediaSource = MediaSource.CreateFromStream(stream, mimeType);
+                stream = fileStream.AsRandomAccessStream();
+                mediaSource = MediaSource.CreateFromStream(stream, mimeType);
 
                 Log.Info("AudioLevelService: stream path mime={Mime} size={Size}MB",
-                    mimeType, new FileInfo(filePath).Length / (1024.0 * 1024.0));
+                    mimeType, fileStream.Length / (1024.0 * 1024.0));
 
                 await CreateGraphCommon(createDeviceOutput);
 
@@ -507,13 +532,17 @@ namespace XFiles.Audio
                 if (nodeResult.Status != MediaSourceAudioInputNodeCreationStatus.Success)
                 {
                     Log.Warn("AudioLevelService: MediaSourceAudioInputNode failed: {Status}", nodeResult.Status);
-                    stream.Dispose();
-                    fileStream.Dispose();
+                    try { mediaSource.Dispose(); } catch { }
+                    try { stream.Dispose(); } catch { }
+                    try { fileStream.Dispose(); } catch { }
                     MediaFailed?.Invoke(this, EventArgs.Empty);
-                    Stop();
+                    StopCore();
                     return;
                 }
 
+                _activeMediaSource = mediaSource;
+                _activeRandomStream = stream;
+                _activeFileStream = fileStream;
                 _mediaSourceNode = nodeResult.Node;
 
                 if (createDeviceOutput)
@@ -529,17 +558,6 @@ namespace XFiles.Audio
 
                 _isAnalyzing = true;
                 Log.Info("AudioLevelService: IsAnalyzing=true (LoadViaStream)");
-                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-                try { if (GC.TryStartNoGCRegion(NoGcRegionSize)) _gcRegionActive = true; } catch { }
-                if (_gcRegionActive)
-                {
-                    long netAlloc = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
-                    int tid = Environment.CurrentManagedThreadId;
-#if AUDIO_LEVEL_DEBUG
-                    Log.Verb("AudioLevelService[TID={Tid}]: NoGCRegion started, size={Size}MB setupAlloc={Setup}KB totalMem={Total}KB",
-                        tid, NoGcRegionSize / (1024 * 1024), netAlloc / 1024, GC.GetTotalMemory(false) / 1024);
-#endif
-                }
                 _graph.Start();
                 _isGraphRunning = true;
                 StartDriftMonitor();
@@ -548,8 +566,11 @@ namespace XFiles.Audio
             catch (Exception ex)
             {
                 Log.Warn("AudioLevelService: LoadViaStream failed", ex);
+                if (!ReferenceEquals(_activeMediaSource, mediaSource)) try { mediaSource?.Dispose(); } catch { }
+                if (!ReferenceEquals(_activeRandomStream, stream)) try { stream?.Dispose(); } catch { }
+                if (!ReferenceEquals(_activeFileStream, fileStream)) try { fileStream?.Dispose(); } catch { }
                 MediaFailed?.Invoke(this, EventArgs.Empty);
-                Stop();
+                StopCore();
             }
         }
 
@@ -561,15 +582,15 @@ namespace XFiles.Audio
 
         public void Pause()
         {
-            if (_graph == null) return;
+            var graph = _graph;
+            if (graph == null) return;
             try
             {
                 if (_remoteStreamNode && _mediaSourceNode != null)
                 {
                     try { _mediaSourceNode.Stop(); } catch { }
                 }
-                _graph.Stop();
-                EndGcRegion();
+                graph.Stop();
                 _isGraphRunning = false;
                 _driftCts?.Cancel();
                 Log.Info("AudioLevelService: paused");
@@ -582,27 +603,17 @@ namespace XFiles.Audio
 
         public void Resume()
         {
-            if (_graph == null) { Log.Dbg("AudioLevelService.Resume: _graph is null, returning"); return; }
+            var graph = _graph;
+            if (graph == null) { Log.Dbg("AudioLevelService.Resume: _graph is null, returning"); return; }
             try
             {
-                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-                try { if (GC.TryStartNoGCRegion(NoGcRegionSize)) _gcRegionActive = true; } catch { }
-                if (_gcRegionActive)
-                {
-                    long netAlloc = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
-                    int tid = Environment.CurrentManagedThreadId;
-#if AUDIO_LEVEL_DEBUG
-                    Log.Verb("AudioLevelService[TID={Tid}]: NoGCRegion started, size={Size}MB setupAlloc={Setup}KB totalMem={Total}KB",
-                        tid, NoGcRegionSize / (1024 * 1024), netAlloc / 1024, GC.GetTotalMemory(false) / 1024);
-#endif
-                }
                 Log.Dbg("AudioLevelService.Resume: remoteStreamNode={Remote} mediaSourceNode={Node} graphLive={Graph}",
-                    _remoteStreamNode, _mediaSourceNode != null, _graph != null);
+                    _remoteStreamNode, _mediaSourceNode != null, graph != null);
                 if (_remoteStreamNode && _mediaSourceNode != null)
                 {
                     try { _mediaSourceNode.Start(); } catch { }
                 }
-                _graph.Start();
+                graph.Start();
                 _isGraphRunning = true;
                 StartDriftMonitor();
                 _isAnalyzing = true;
@@ -644,7 +655,27 @@ namespace XFiles.Audio
             }
         }
 
+        private void DisposeActiveMediaResources()
+        {
+            var ms = _activeMediaSource;
+            _activeMediaSource = null;
+            if (ms != null) { try { ms.Dispose(); } catch { } }
+
+            var rs = _activeRandomStream;
+            _activeRandomStream = null;
+            if (rs != null) { try { rs.Dispose(); } catch { } }
+
+            var fs = _activeFileStream;
+            _activeFileStream = null;
+            if (fs != null) { try { fs.Dispose(); } catch { } }
+        }
+
         public void Stop()
+        {
+            StopCore();
+        }
+
+        private void StopCore()
         {
             Interlocked.Increment(ref _loadGeneration);
             _isAnalyzing = false;
@@ -661,20 +692,27 @@ namespace XFiles.Audio
             if (_graph != null)
             {
                 try { _graph.Stop(); } catch { }
-                EndGcRegion();
                 try { _graph.QuantumStarted -= OnQuantumStarted; } catch { }
 
                 if (_fileInputNode != null)
                 {
                     try { _fileInputNode.FileCompleted -= OnFileCompleted; } catch { }
+                    try { _fileInputNode.Dispose(); } catch { }
+                    _fileInputNode = null;
                 }
 
-                _fileInputNode = null;
+                try { _frameOutputNode?.Dispose(); } catch { }
+                try { _deviceOutputNode?.Dispose(); } catch { }
+                try { _graph.Dispose(); } catch { }
+
                 _deviceOutputNode = null;
                 _frameOutputNode = null;
                 _graph = null;
             }
 
+            DisposeActiveMediaResources();
+
+            try { _swapCts?.Cancel(); } catch { }
             _swapCts?.Dispose();
             _swapCts = null;
 
@@ -688,7 +726,8 @@ namespace XFiles.Audio
 
 #if AUDIO_ANALYSIS
             _frameReady = false;
-            _frameCopyCount = 0;
+            _frameWriteCount = 0;
+            StopFftWorker();
 
             for (int i = 0; i < BandCount; i++)
             {
@@ -713,6 +752,19 @@ namespace XFiles.Audio
             if (string.IsNullOrEmpty(filePath))
                 return;
 
+            await _loadLock.WaitAsync();
+            try
+            {
+                await SwapSourceCoreAsync(filePath, forceStream);
+            }
+            finally
+            {
+                _loadLock.Release();
+            }
+        }
+
+        private async Task SwapSourceCoreAsync(string filePath, bool forceStream)
+        {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             _swapCts?.Cancel();
             _swapCts?.Dispose();
@@ -720,7 +772,7 @@ namespace XFiles.Audio
 
             if (_graph == null)
             {
-                await LoadAndPlay(filePath, forceStream);
+                await LoadInternalCore(filePath, createDeviceOutput: true, forceStream: forceStream);
                 return;
             }
 
@@ -730,7 +782,6 @@ namespace XFiles.Audio
             if (_isGraphRunning)
             {
                 try { _graph.Stop(); } catch { }
-                EndGcRegion();
                 Interlocked.Exchange(ref _isProcessing, 0);
                 _isGraphRunning = false;
             }
@@ -760,28 +811,27 @@ namespace XFiles.Audio
                 catch { }
                 _mediaSourceNode = null;
             }
+            DisposeActiveMediaResources();
 
+            FileStream fileStream = null;
+            IRandomAccessStream randomStream = null;
+            MediaSource mediaSource = null;
             try
             {
-                // Primary path: raw FileStream → MediaSource. Skips the slow
-                // StorageFile.GetFileFromPathAsync + CreateFileInputNodeAsync
-                // round-trip (UWP path resolution is expensive for arbitrary
-                // drive paths on Xbox). The stream path is already proven for
-                // growing chiptune WAVs — MP3s read just as well from a seekable
-                // stream, which is what makes next/prev swaps feel instant.
-                // Chiptune WAVs (possibly at game AI rate, e.g. USF 22047 Hz) also
-                // must go through the stream path — the file node can fail to open
-                // them inside an already-running graph.
                 filePath = XFiles.Audio.RetroAudioPlayer.ResolveChiptuneWavPath(filePath);
-                var fileStream = new FileStream(filePath,
+                fileStream = new FileStream(filePath,
                     FileMode.Open, FileAccess.Read,
                     FileShare.Read | FileShare.Write | FileShare.Delete,
                     1048576, true);
-                var mediaSource = MediaSource.CreateFromStream(
-                    fileStream.AsRandomAccessStream(), forceStream ? "audio/wav" : "audio/mpeg");
+                randomStream = fileStream.AsRandomAccessStream();
+                mediaSource = MediaSource.CreateFromStream(
+                    randomStream, forceStream ? "audio/wav" : "audio/mpeg");
                 var nodeResult = await _graph.CreateMediaSourceAudioInputNodeAsync(mediaSource);
                 if (nodeResult.Status == MediaSourceAudioInputNodeCreationStatus.Success)
                 {
+                    _activeMediaSource = mediaSource;
+                    _activeRandomStream = randomStream;
+                    _activeFileStream = fileStream;
                     _mediaSourceNode = nodeResult.Node;
                     _mediaSourceNode.AddOutgoingConnection(_deviceOutputNode);
                     _mediaSourceNode.AddOutgoingConnection(_frameOutputNode);
@@ -790,7 +840,9 @@ namespace XFiles.Audio
                 else
                 {
                     Log.Warn("AudioLevelService: SwapSource stream node failed ({Status}) — falling back to file node", nodeResult.Status);
-                    fileStream.Dispose();
+                    try { mediaSource.Dispose(); } catch { }
+                    try { randomStream.Dispose(); } catch { }
+                    try { fileStream.Dispose(); } catch { }
 
                     // Fallback: StorageFile + file input node (rare).
                     StorageFile storageFile = null;
@@ -813,7 +865,7 @@ namespace XFiles.Audio
                     {
                         Log.Warn("AudioLevelService: SwapSource file fallback — could not resolve {Path}", filePath);
                         MediaFailed?.Invoke(this, EventArgs.Empty);
-                        Stop();
+                        StopCore();
                         return;
                     }
 
@@ -822,7 +874,7 @@ namespace XFiles.Audio
                     {
                         Log.Warn("AudioLevelService: SwapSource file node failed: {Status}", fileResult.Status);
                         MediaFailed?.Invoke(this, EventArgs.Empty);
-                        Stop();
+                        StopCore();
                         return;
                     }
                     _fileInputNode = fileResult.FileInputNode;
@@ -835,24 +887,16 @@ namespace XFiles.Audio
             catch (Exception ex)
             {
                 Log.Warn("AudioLevelService: SwapSource failed", ex);
+                if (!ReferenceEquals(_activeMediaSource, mediaSource)) try { mediaSource?.Dispose(); } catch { }
+                if (!ReferenceEquals(_activeRandomStream, randomStream)) try { randomStream?.Dispose(); } catch { }
+                if (!ReferenceEquals(_activeFileStream, fileStream)) try { fileStream?.Dispose(); } catch { }
                 MediaFailed?.Invoke(this, EventArgs.Empty);
-                Stop();
+                StopCore();
                 return;
             }
 
             try
             {
-                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-                try { if (GC.TryStartNoGCRegion(NoGcRegionSize)) _gcRegionActive = true; } catch { }
-                if (_gcRegionActive)
-                {
-                    long netAlloc = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
-                    int tid = Environment.CurrentManagedThreadId;
-#if AUDIO_LEVEL_DEBUG
-                    Log.Verb("AudioLevelService[TID={Tid}]: NoGCRegion started, size={Size}MB setupAlloc={Setup}KB totalMem={Total}KB",
-                        tid, NoGcRegionSize / (1024 * 1024), netAlloc / 1024, GC.GetTotalMemory(false) / 1024);
-#endif
-                }
                 _graph.Start();
                 _isGraphRunning = true;
                 StartDriftMonitor();
@@ -862,7 +906,7 @@ namespace XFiles.Audio
             catch (Exception ex)
             {
                 Log.Warn("AudioLevelService: SwapSource post-startup failed", ex);
-                Stop();
+                StopCore();
             }
         }
 
@@ -962,34 +1006,37 @@ namespace XFiles.Audio
                 uint capacity;
                 byteAccess.GetBuffer(out dataByte, out capacity);
 
-                int floatCount = (int)(capacity / sizeof(float));
-                int totalSamples = floatCount / _channels;
-                int fftSamples = Math.Min(FftSize, totalSamples);
+                int channels = _channels;
+                if (channels <= 0) return;
 
-                // Bounds check: ensure (fftSamples-1)*_channels + ch stays within floatCount
-                int maxSafeSamples = (floatCount - _channels) / _channels;
-                if (maxSafeSamples < 0) maxSafeSamples = 0;
-                fftSamples = Math.Min(fftSamples, maxSafeSamples);
-                if (fftSamples == 0) return;
+                int floatCount = (int)(capacity / sizeof(float));
+                int totalSamples = floatCount / channels;
+                int fftSamples = Math.Min(FftSize, totalSamples);
+                if (fftSamples <= 0) return;
 
 #if AUDIO_LEVEL_DEBUG
                 if (_quantumLogCounter <= 3)
                 {
-                    Log.Dbg("AudioLevelService.CopyFrameToBuffer: q#{Cnt} cap={Cap} flt={Flt} ch={Ch} total={Total} fft={Fft} maxSafe={Safe}",
-                        _quantumLogCounter, capacity, floatCount, _channels, totalSamples, fftSamples, maxSafeSamples);
+                    Log.Dbg("AudioLevelService.CopyFrameToBuffer: q#{Cnt} cap={Cap} flt={Flt} ch={Ch} total={Total} fft={Fft}",
+                        _quantumLogCounter, capacity, floatCount, channels, totalSamples, fftSamples);
                 }
 #endif
 
-                int channelsToAvg = Math.Min(2, _channels);
-                for (int i = 0; i < fftSamples; i++)
+                int channelsToAvg = Math.Min(2, channels);
+                float[] dst;
+                lock (_frameSwapLock)
                 {
-                    float sum = 0f;
-                    for (int ch = 0; ch < channelsToAvg; ch++)
-                        sum += ((float*)dataByte)[i * _channels + ch];
-                    _frameCopyBuffer[i] = sum / channelsToAvg;
+                    dst = _frameWriteBuffer;
+                    for (int i = 0; i < fftSamples; i++)
+                    {
+                        float sum = 0f;
+                        for (int ch = 0; ch < channelsToAvg; ch++)
+                            sum += ((float*)dataByte)[i * channels + ch];
+                        dst[i] = sum / channelsToAvg;
+                    }
+                    _frameWriteCount = fftSamples;
+                    _frameReady = true;
                 }
-                _frameCopyCount = fftSamples;
-                _frameReady = true;
                 _fftSignal.Set();
             }
         }
@@ -998,7 +1045,18 @@ namespace XFiles.Audio
         {
             try
             {
-            int fftSamples = _frameCopyCount;
+            int fftSamples;
+            float[] src;
+            lock (_frameSwapLock)
+            {
+                if (!_frameReady) return;
+                _frameReady = false;
+                fftSamples = _frameWriteCount;
+                // Swap front/back buffers so the audio quantum thread never tears FFT reads
+                src = _frameWriteBuffer;
+                _frameWriteBuffer = _frameReadBuffer;
+                _frameReadBuffer = src;
+            }
 
             if (fftSamples <= 0 || fftSamples > FftSize)
             {
@@ -1006,7 +1064,7 @@ namespace XFiles.Audio
                 return;
             }
 
-            Array.Copy(_frameCopyBuffer, _windowedBuffer, fftSamples);
+            Array.Copy(src, _windowedBuffer, fftSamples);
             for (int i = fftSamples; i < FftSize; i++)
                 _windowedBuffer[i] = 0f;
 
@@ -1050,7 +1108,8 @@ namespace XFiles.Audio
                 _bandDb[b] = Math.Min(1f, normalized * 2.0f);
             }
 
-            float dt = (float)FftSize / _sampleRate;
+            int sr = _sampleRate > 0 ? _sampleRate : 48000;
+            float dt = (float)FftSize / sr;
             for (int b = 0; b < BandCount; b++)
             {
                 float target = _bandDb[b];
@@ -1117,15 +1176,19 @@ namespace XFiles.Audio
 
         private TimeSpan CurrentNodePosition()
         {
-            if (_mediaSourceNode != null) return _mediaSourceNode.Position;
-            if (_fileInputNode != null) return _fileInputNode.Position;
+            var ms = _mediaSourceNode;
+            if (ms != null) return ms.Position;
+            var fn = _fileInputNode;
+            if (fn != null) return fn.Position;
             return TimeSpan.Zero;
         }
 
         private TimeSpan CurrentNodeDuration()
         {
-            if (_mediaSourceNode != null) return _mediaSourceNode.Duration;
-            if (_fileInputNode != null) return _fileInputNode.Duration;
+            var ms = _mediaSourceNode;
+            if (ms != null) return ms.Duration;
+            var fn = _fileInputNode;
+            if (fn != null) return fn.Duration;
             return TimeSpan.Zero;
         }
 
@@ -1200,7 +1263,7 @@ namespace XFiles.Audio
                     while (off + 8 <= n)
                     {
                         var id = System.Text.Encoding.ASCII.GetString(head, off, 4);
-                        int size = head[off + 4] | (head[off + 5] << 8) | (head[off + 6] << 16) | (head[off + 7] << 24);
+                        uint uSize = (uint)(head[off + 4] | (head[off + 5] << 8) | (head[off + 6] << 16) | (head[off + 7] << 24));
                         if (id == "fmt ")
                         {
                             if (off + 24 <= n)
@@ -1212,9 +1275,12 @@ namespace XFiles.Audio
                         }
                         else if (id == "data")
                         {
-                            dataBytes = size;
+                            dataBytes = uSize;
+                            break;
                         }
-                        off += 8 + size + (size & 1);
+                        long next = (long)off + 8 + uSize + (uSize & 1u);
+                        if (next <= off || next > n) break;
+                        off = (int)next;
                     }
 
                     if (rate > 0)
@@ -1228,7 +1294,7 @@ namespace XFiles.Audio
             }
             catch (Exception ex)
             {
-                Log.Warn("AudioLevelService: LogWavHeader failed for {Path}", ex);
+                Log.Warn("AudioLevelService: LogWavHeader failed for {Path}", ex, filePath);
                 return 0;
             }
         }
@@ -1236,7 +1302,8 @@ namespace XFiles.Audio
 #if AUDIO_ANALYSIS
         private void StartFftWorker()
         {
-            if (_fftWorker != null) return;
+            if (_fftWorker != null && _fftWorker.IsAlive) return;
+            _fftRunning = true;
             _fftWorker = new Thread(FftWorkerLoop)
             {
                 IsBackground = true,
@@ -1248,9 +1315,11 @@ namespace XFiles.Audio
 
         private void StopFftWorker()
         {
-            if (_fftWorker == null) return;
+            var worker = _fftWorker;
+            if (worker == null) return;
+            _fftRunning = false;
             _fftSignal.Set();
-            _fftWorker.Join(500);
+            try { worker.Join(500); } catch { }
             _fftWorker = null;
             _fftSignal.Reset();
         }
@@ -1258,36 +1327,21 @@ namespace XFiles.Audio
         private void FftWorkerLoop()
         {
             Log.Dbg("AudioLevelService: FFT worker started");
-            while (true)
+            while (_fftRunning)
             {
                 if (_fftSignal.Wait(100))
                 {
                     _fftSignal.Reset();
                 }
+                if (!_fftRunning) break;
                 if (_isAnalyzing && _frameReady)
                 {
-                    _frameReady = false;
                     ProcessFrameFromBuffer();
                 }
             }
+            Log.Dbg("AudioLevelService: FFT worker stopped");
         }
 #endif
-
-        private void EndGcRegion()
-        {
-            if (_gcRegionActive)
-            {
-                _gcRegionActive = false;
-                long memBefore = GC.GetTotalMemory(false);
-                try { GC.EndNoGCRegion(); } catch { }
-                long totalFreed = memBefore - GC.GetTotalMemory(true);
-                int tid = Environment.CurrentManagedThreadId;
-#if AUDIO_LEVEL_DEBUG
-                Log.Verb("AudioLevelService[TID={Tid}]: NoGCRegion ended, totalMem={Total}KB estimatedFreed={Freed}KB",
-                    tid, GC.GetTotalMemory(false) / 1024, Math.Max(0, totalFreed) / 1024);
-#endif
-            }
-        }
 
         public void Dispose()
         {

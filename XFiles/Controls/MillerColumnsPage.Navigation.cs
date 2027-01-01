@@ -236,7 +236,7 @@ namespace XFiles.Controls
                     return true;
                 }));
 
-            _router.Add(new OverlayHandler(40,
+            _router.Add(new OverlayHandler(46,
                 () => ShareDialogControl.IsVisible,
                 (k, r) => { ShareDialogControl.HandleDPad(k); return true; },
                 (k) => { ShareDialogControl.HandleDPad(k); return true; }));
@@ -270,9 +270,10 @@ namespace XFiles.Controls
                 (k, r) => _fsPickerVisible ? false : true,
                 (k) =>
                 {
-                    if (_fsPickerVisible) return false;
+                    if (_fsPickerVisible) return k == VirtualKey.GamepadX;
                     if (k == VirtualKey.GamepadB) { CloseAudioFullscreen(); UpdateMediaPlayerFocusUI(); }
                     else if (k == VirtualKey.GamepadA) { ToggleAudioFullscreenPlayPause(); }
+                    else if (k == VirtualKey.GamepadX) { ReturnAudioFullscreenToEmbedded(); }
                     return true;
                 }));
 
@@ -287,6 +288,7 @@ namespace XFiles.Controls
                 (k) =>
                 {
                     if (k == VirtualKey.GamepadA) OnFsVideoInput();
+                    else if (k == VirtualKey.GamepadX) ReturnVideoFullscreenToEmbedded();
                     else if (k == VirtualKey.GamepadB)
                     {
                         if (FSControlsBar.Opacity > 0.0 || FSLegendText.Opacity > 0.0)
@@ -308,13 +310,15 @@ namespace XFiles.Controls
 
         private void SkipSeparatorRow(bool up, IReadOnlyList<FileEntry> entries, int count)
         {
-            if (count < 2 || CurrentList.SelectedIndex < 0 || CurrentList.SelectedIndex >= count)
+            if (entries == null || count < 2 || CurrentList.SelectedIndex < 0 || CurrentList.SelectedIndex >= count)
                 return;
-            while (entries != null && entries[CurrentList.SelectedIndex].IsSeparator)
+            int steps = 0;
+            while (steps < count && entries[CurrentList.SelectedIndex].IsSeparator)
             {
                 CurrentList.SelectedIndex = up
                     ? (CurrentList.SelectedIndex == 0 ? count - 1 : CurrentList.SelectedIndex - 1)
                     : (CurrentList.SelectedIndex >= count - 1 ? 0 : CurrentList.SelectedIndex + 1);
+                steps++;
             }
         }
 
@@ -397,16 +401,18 @@ namespace XFiles.Controls
         public void OnDPadLeft()
         {
             if (_router.RouteDPad(VirtualKey.GamepadDPadLeft, false)) return;
+            if (_fsPickerVisible) { SwitchFsPickerCategory(-1); return; }
 
             if (_isMediaPlayerActive) return;
             if (_isBatchMode) return;
-            _slideFromRight = false;
+            _pendingColumnSlide = -1;
             _ = _navigator.DrillOutAsync();
         }
 
         public void OnDPadRight()
         {
             if (_router.RouteDPad(VirtualKey.GamepadDPadRight, false)) return;
+            if (_fsPickerVisible) { SwitchFsPickerCategory(1); return; }
 
             if (_isMediaPlayerActive) return;
             if (_isBatchMode) return;
@@ -415,10 +421,11 @@ namespace XFiles.Controls
             if (sel != null && sel.Name == "..")
             {
                 Log.Info("OnDPadRight: '..' selected → DrillOutAsync");
+                _pendingColumnSlide = -1;
                 _ = _navigator.DrillOutAsync();
                 return;
             }
-            _slideFromRight = true;
+            _pendingColumnSlide = 1;
             _ = _navigator.DrillInAsync();
         }
 
@@ -449,7 +456,7 @@ namespace XFiles.Controls
             var selected = CurrentList.SelectedItem as EntryViewModel;
             if (selected == null || selected.IsSeparator)
             {
-                _slideFromRight = true;
+                _pendingColumnSlide = 1;
                 _ = _navigator.DrillInAsync();
                 return;
             }
@@ -458,13 +465,14 @@ namespace XFiles.Controls
             if (selected.Name == "..")
             {
                 Log.Info("OnConfirm: '..' selected → DrillOutAsync");
+                _pendingColumnSlide = -1;
                 _ = _navigator.DrillOutAsync();
                 return;
             }
 
             if (selected.IsDirectory || selected.IsArchive)
             {
-                _slideFromRight = true;
+                _pendingColumnSlide = 1;
                 _ = _navigator.DrillInAsync();
             }
             else
@@ -626,7 +634,7 @@ namespace XFiles.Controls
             else
             {
                 Log.Info("OnConfirm: multi-track chiptune ({Count} tracks) — drilling into {Path}", trackCount, selected.FullPath);
-                _slideFromRight = true;
+                _pendingColumnSlide = 1;
                 await _navigator.DrillInAsync();
             }
         }
@@ -673,7 +681,7 @@ namespace XFiles.Controls
             else
             {
                 Log.Info("OnConfirm: multi-track remote chiptune ({Count} tracks) — drilling into {Name}", trackCount, name);
-                _slideFromRight = true;
+                _pendingColumnSlide = 1;
                 await _navigator.DrillInAsync();
             }
         }
@@ -937,6 +945,15 @@ namespace XFiles.Controls
 
                 if (RetroAudioPlayer.IsChiptuneFile(ext))
                 {
+                    if (MediaPreview.CanHandoffNetworkAudio(share, path) && !string.IsNullOrEmpty(MediaPreview.CurrentFilePath))
+                    {
+                        OpenAudioFullscreen(MediaPreview.CurrentFilePath, MediaPreview.CurrentPosition, Math.Max(0, selected.ChiptuneTrackIndex));
+                        _fsIsNetwork = true;
+                        _fsNetworkLocationId = current.NetworkLocationId;
+                        _fsNetworkShare = share;
+                        _fsNetworkPath = path;
+                        return;
+                    }
                     string tempPath = await CacheRemoteFileAsync(current.NetworkLocationId, share, path, name);
                     if (tempPath == null)
                     {
@@ -950,7 +967,21 @@ namespace XFiles.Controls
                     // OpenAudioFullscreen resets the network flag — restore it so
                     // LB/RB keeps navigating the network list for remote chiptunes.
                     _fsIsNetwork = true;
+                    _fsNetworkLocationId = current.NetworkLocationId;
+                    _fsNetworkShare = share;
                     _fsNetworkPath = path;
+                    return;
+                }
+
+                string title = System.IO.Path.GetFileNameWithoutExtension(name);
+                if (FilePreviewService.IsVideoFile(ext) && MediaPreview.CanHandoffNetworkVideo(share, path))
+                {
+                    ShowVideoFullscreenHandoff(null, current.NetworkLocationId, share, path);
+                    return;
+                }
+                if (!FilePreviewService.IsVideoFile(ext) && MediaPreview.CanHandoffNetworkAudio(share, path))
+                {
+                    OpenRemoteAudioFullscreenHandoff(title, current.NetworkLocationId, share, path);
                     return;
                 }
 
@@ -966,7 +997,6 @@ namespace XFiles.Controls
                     Task.Run(() => _navigator.OpenNetworkStreamAsync(current.NetworkLocationId, share, path))
                         .GetAwaiter().GetResult();
 
-                string title = System.IO.Path.GetFileNameWithoutExtension(name);
                 if (FilePreviewService.IsVideoFile(ext))
                 {
                     var pos = (_isMediaPlayerActive && !MediaPreview.IsAudioMode)
@@ -1030,10 +1060,14 @@ namespace XFiles.Controls
                 Log.Warn("OnRefresh: no local path for video {Name}", selected.Name);
                 return;
             }
+            if (MediaPreview.CanHandoffLocalVideo(path))
+            {
+                ShowVideoFullscreenHandoff(path);
+                return;
+            }
             var pos = (_isMediaPlayerActive && !MediaPreview.IsAudioMode)
                 ? MediaPreview.CurrentPosition
                 : TimeSpan.Zero;
-            if (_isMediaPlayerActive) { MediaPreview.StopPlayer(); UpdateMediaPlayerFocusUI(); }
             await ShowMediaFullscreenAsync(new Uri(path), true, pos);
         }
 
@@ -1048,7 +1082,8 @@ namespace XFiles.Controls
             var pos = (_isMediaPlayerActive && MediaPreview.IsAudioMode)
                 ? MediaPreview.CurrentPosition
                 : TimeSpan.Zero;
-            if (_isMediaPlayerActive) { MediaPreview.StopPlayer(); UpdateMediaPlayerFocusUI(); }
+            // Let OpenAudioFullscreen perform a zero-gap live handoff if MediaPreview
+            // is already playing this exact track; otherwise it stops MediaPreview itself.
             OpenAudioFullscreen(path, pos);
         }
 
@@ -1079,7 +1114,7 @@ namespace XFiles.Controls
 
             // B button → go to parent directory
             Log.Info("OnBack: → DrillOutAsync");
-            _slideFromRight = false;
+            _pendingColumnSlide = -1;
             _ = _navigator.DrillOutAsync();
         }
 
@@ -1101,11 +1136,11 @@ namespace XFiles.Controls
 
         public void OnContextMenuLongPress()
         {
-            if (_router.RouteButton(VirtualKey.GamepadY)) return;
             if (IsAnyFullscreen) return;
             if (IsAnyOverlayVisible) return;
             if (StartMenuControl.IsOpen) return;
             if (FileActionSheetControl.IsOpen) return;
+            if (_router.RouteButton(VirtualKey.GamepadY)) return;
             if (_isMediaPlayerActive) return;
 
             bool inFavorites = _navigator.Current?.IsFavorite == true;
@@ -1400,6 +1435,7 @@ namespace XFiles.Controls
         private bool IsAnyOverlayVisible =>
             PlaceholderOverlay.Visibility == Visibility.Visible
             || AboutOverlay.Visibility == Visibility.Visible
+            || ErrorOverlay.Visibility == Visibility.Visible
             || InputDialogControl.Visibility == Visibility.Visible
             || PortalCredentialsDialogControl.Visibility == Visibility.Visible
             || PortalSetupDialogControl.IsVisible
@@ -1409,15 +1445,38 @@ namespace XFiles.Controls
             || FileOperationConfirmDialogControl.IsDialogVisible
             || FolderBrowserDialogControl.IsOpen
             || OpProgressDialog.IsOpen
+            || VideoTrackMenuControl.IsOpen
+            || LetterGridControl.IsOpen
+            || NetworkLocationDialogControl.Visibility == Visibility.Visible
+            || HostKeyDialogControl.IsDialogVisible
+            || PermissionsDialogControl.IsOpen
+            || FilePropertiesDialogControl.IsOpen
+            || DiskUsageDialogControl.IsOpen
+            || SettingsPageControl.IsVisible
+            || ControlsGuideControl.IsVisible
+            || LogsPageControl.IsVisible
+            || ShareDialogControl.IsVisible
+            || UrlDownloadOverlayControl.IsOpen
+            || TextEditorOverlayControl.IsOpen
             || _fsPickerVisible;
 
         private bool IsAnyFullscreen =>
             ImageFullScreen.IsOpen || PdfFullScreen.IsOpen
+            || TextEditorOverlayControl.IsOpen
             || VideoFullScreenPanel.Visibility == Visibility.Visible
             || AudioFullScreenPanel.Visibility == Visibility.Visible;
 
         public void OnPageUp()
         {
+            if (_fsPickerVisible)
+            {
+                if (FsVisualizerList.Items.Count > 0)
+                {
+                    FsVisualizerList.SelectedIndex = Math.Max(0, FsVisualizerList.SelectedIndex - 6);
+                    FsVisualizerList.ScrollIntoView(FsVisualizerList.SelectedItem);
+                }
+                return;
+            }
             if (ImageFullScreen.IsOpen) { ImageFullScreen.HandleButton((Windows.System.VirtualKey)VK_LT); return; }
             if (PdfFullScreen.IsOpen) return;
             if (VideoFullScreenPanel.Visibility == Visibility.Visible) { HandleContinuousSeek(-5); return; }
@@ -1431,6 +1490,15 @@ namespace XFiles.Controls
 
         public void OnPageDown()
         {
+            if (_fsPickerVisible)
+            {
+                if (FsVisualizerList.Items.Count > 0)
+                {
+                    FsVisualizerList.SelectedIndex = Math.Min(FsVisualizerList.Items.Count - 1, FsVisualizerList.SelectedIndex + 6);
+                    FsVisualizerList.ScrollIntoView(FsVisualizerList.SelectedItem);
+                }
+                return;
+            }
             if (ImageFullScreen.IsOpen) { ImageFullScreen.HandleButton((Windows.System.VirtualKey)VK_RT); return; }
             if (PdfFullScreen.IsOpen) return;
             if (VideoFullScreenPanel.Visibility == Visibility.Visible) { HandleContinuousSeek(5); return; }
@@ -1444,6 +1512,7 @@ namespace XFiles.Controls
 
         public void OnSeekBack()
         {
+            if (_fsPickerVisible) { SwitchFsPickerCategory(-1); return; }
             if (ImageFullScreen.IsOpen) return;
             if (PdfFullScreen.IsOpen) { PdfFullScreen.HandleBumper(true); return; }
             if (AudioFullScreenPanel.Visibility == Visibility.Visible) { NavigateAudioTrack(-1); return; }
@@ -1454,6 +1523,7 @@ namespace XFiles.Controls
 
         public void OnSeekForward()
         {
+            if (_fsPickerVisible) { SwitchFsPickerCategory(1); return; }
             if (ImageFullScreen.IsOpen) return;
             if (PdfFullScreen.IsOpen) { PdfFullScreen.HandleBumper(false); return; }
             if (AudioFullScreenPanel.Visibility == Visibility.Visible) { NavigateAudioTrack(1); return; }
@@ -1530,7 +1600,11 @@ namespace XFiles.Controls
                 return;
             }
             bool isMedia = VideoFullScreenPanel.Visibility == Visibility.Visible || _isMediaPlayerActive || AudioFullScreenPanel.Visibility == Visibility.Visible;
-            if (!isMedia) { _ltWasDown = false; _rtWasDown = false; return; }
+            if (!isMedia) { _ltWasDown = false; _rtWasDown = false; _lastTriggerTickMs = 0; return; }
+
+            long nowMs = Environment.TickCount;
+            double dtMs = _lastTriggerTickMs > 0 ? Math.Clamp(nowMs - _lastTriggerTickMs, 1, 100) : 33;
+            _lastTriggerTickMs = nowMs;
 
             const float Threshold = 0.3f;
 
@@ -1540,7 +1614,7 @@ namespace XFiles.Controls
             if (ltDown)
             {
                 if (!_ltWasDown) _ltHoldMs = 0;
-                _ltHoldMs += 16;
+                _ltHoldMs += dtMs;
                 if (_seekCooldown <= 0)
                 {
                     int seek = ComputeAcceleratedSeek(_ltHoldMs);
@@ -1557,7 +1631,7 @@ namespace XFiles.Controls
             if (rtDown)
             {
                 if (!_rtWasDown) _rtHoldMs = 0;
-                _rtHoldMs += 16;
+                _rtHoldMs += dtMs;
                 if (_seekCooldown <= 0)
                 {
                     int seek = ComputeAcceleratedSeek(_rtHoldMs);
@@ -1573,8 +1647,10 @@ namespace XFiles.Controls
 
             _ltWasDown = ltDown;
             _rtWasDown = rtDown;
-            if (_seekCooldown > 0) _seekCooldown -= 16;
+            if (_seekCooldown > 0) _seekCooldown -= dtMs;
         }
+
+        private long _lastTriggerTickMs;
 
         private static int ComputeAcceleratedSeek(double holdMs)
         {
@@ -1654,6 +1730,8 @@ namespace XFiles.Controls
                 PdfFullScreen.HandleRightStick(x, y);
                 return;
             }
+            if (IsAnyOverlayVisible || StartMenuControl.IsOpen || FileActionSheetControl.IsOpen)
+                return;
             if (AudioFullScreenPanel.Visibility == Visibility.Visible)
             {
                 UpdateFsVolume(y);
@@ -1699,6 +1777,8 @@ namespace XFiles.Controls
                 PdfFullScreen.HandleRightStick(x, y);
                 return;
             }
+            if (IsAnyOverlayVisible || StartMenuControl.IsOpen || FileActionSheetControl.IsOpen)
+                return;
             if (AudioFullScreenPanel.Visibility == Visibility.Visible)
             {
                 UpdateFsVolume(y);
@@ -1817,7 +1897,10 @@ namespace XFiles.Controls
             {
                 _ = Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
                 {
-                    CycleAudioVisualizer();
+                    if (_fsPickerVisible)
+                        CloseFsPicker();
+                    else
+                        CycleAudioVisualizer();
                 });
             }
         }

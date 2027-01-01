@@ -75,14 +75,23 @@ namespace XFiles.Controls
         private int _ownedAudioGen = -1;
 
 
+        private MediaPlayer _sharedVideoPlayer;
+        private bool _videoHandedOff;
+        private bool _videoOpened;
+        private bool _desiredPlaying;
+
         private MediaPlaybackItem _currentPlaybackItem;
         private List<SubtitleTrack> _currentSubtitleTracks = new List<SubtitleTrack>();
         private List<AudioTrackInfo> _currentAudioTracks = new List<AudioTrackInfo>();
         private int _currentSubtitleIndex = -1;
         private int _currentAudioIndex = -1;
+        private TimeSpan _pendingSeekPosition;
+        private bool _pendingAutoPlay;
 
-        private MediaPlayer Player => MediaPlayerElementControl.MediaPlayer;
-        private MediaPlaybackSession Session => Player?.PlaybackSession;
+        private MediaPlayer Player => _sharedVideoPlayer;
+        private MediaPlaybackSession Session => _sharedVideoPlayer?.PlaybackSession;
+        public MediaPlayer SharedVideoPlayer => _sharedVideoPlayer;
+        public bool IsVideoHandedOff => _videoHandedOff;
 
         public bool IsAudioMode => _isAudioMode;
         public string CurrentFilePath => _currentFilePath;
@@ -143,9 +152,18 @@ namespace XFiles.Controls
             _metadataGuesser = new MetadataGuesser();
             _progressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
             _progressTimer.Tick += OnProgressTimerTick;
-            Player.MediaOpened += OnMediaPlayerOpened;
-            Player.MediaEnded += OnMediaPlayerEnded;
-            Player.MediaFailed += OnMediaPlayerFailed;
+            _sharedVideoPlayer = new MediaPlayer { AutoPlay = false };
+            MediaPlayerElementControl.SetMediaPlayer(_sharedVideoPlayer);
+            _sharedVideoPlayer.MediaOpened += OnMediaPlayerOpened;
+            _sharedVideoPlayer.MediaEnded += OnMediaPlayerEnded;
+            _sharedVideoPlayer.MediaFailed += OnMediaPlayerFailed;
+        }
+
+        public void SyncVolume(double volume)
+        {
+            var clamped = Math.Max(0.0, Math.Min(1.0, volume));
+            if (_sharedVideoPlayer != null)
+                _sharedVideoPlayer.Volume = clamped;
         }
 
         public void LoadFile(string filePath)
@@ -194,14 +212,57 @@ namespace XFiles.Controls
                     Log.Warn("MediaPreviewControl: skipping non-absolute path '{Path}'", filePath);
                     return;
                 }
+                AudioInfoPanel.Visibility = Visibility.Collapsed;
+                _videoOpened = false;
                 var source = MediaSource.CreateFromUri(_currentSourceUri);
                 _currentPlaybackItem = new MediaPlaybackItem(source);
                 Player.Source = _currentPlaybackItem;
             }
 
             _isPlaying = false;
+            _desiredPlaying = false;
+            _pendingSeekPosition = TimeSpan.Zero;
+            _pendingAutoPlay = false;
             UpdatePlayPauseIcon();
             Visibility = Visibility.Visible;
+        }
+
+        /// <summary>
+        /// Shows the embedded video surface immediately with a subtle loading indicator
+        /// before the debounced MediaSource load completes (avoids blank-box stutter).
+        /// </summary>
+        public void ShowVideoPlaceholder()
+        {
+            if (_videoHandedOff) return;
+            Stop();
+            ResetProgressUi();
+            _isAudioMode = false;
+            AudioInfoPanel.Visibility = Visibility.Collapsed;
+            _isPlaying = false;
+            _desiredPlaying = false;
+            UpdatePlayPauseIcon();
+            Visibility = Visibility.Visible;
+        }
+
+        /// <summary>
+        /// Loads a local video/audio file and restores a saved playback position
+        /// and play/pause state once the media opens (used when toggling from
+        /// fullscreen video back to embedded preview).
+        /// </summary>
+        public void LoadFileAt(string filePath, TimeSpan position, bool autoPlay)
+        {
+            LoadFile(filePath);
+            if (_isAudioMode || Player.Source == null) return;
+            _pendingSeekPosition = position;
+            _pendingAutoPlay = autoPlay;
+            if (autoPlay)
+            {
+                Player.Play();
+                _isPlaying = true;
+                _progressTimer.Start();
+                UpdatePlayPauseIcon();
+                PlayerStateChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
 
         /// <summary>
@@ -225,6 +286,8 @@ namespace XFiles.Controls
             Log.Info("MediaPreviewControl: loading remote stream mime={Mime}", mimeType);
 
             _currentSourceUri = null;
+            AudioInfoPanel.Visibility = Visibility.Collapsed;
+            _videoOpened = false;
             try
             {
                 var source = MediaSource.CreateFromStream(stream, mimeType);
@@ -239,8 +302,33 @@ namespace XFiles.Controls
             }
 
             _isPlaying = false;
+            _desiredPlaying = false;
+            _pendingSeekPosition = TimeSpan.Zero;
+            _pendingAutoPlay = false;
             UpdatePlayPauseIcon();
             Visibility = Visibility.Visible;
+        }
+
+        /// <summary>
+        /// Loads a remote (network) video stream and restores a saved playback
+        /// position and play/pause state once the media opens.
+        /// </summary>
+        public void LoadRemoteStreamAt(
+            Windows.Storage.Streams.IRandomAccessStream stream, string mimeType,
+            TimeSpan position, bool autoPlay)
+        {
+            LoadRemoteStream(stream, mimeType);
+            if (Player.Source == null) return;
+            _pendingSeekPosition = position;
+            _pendingAutoPlay = autoPlay;
+            if (autoPlay)
+            {
+                Player.Play();
+                _isPlaying = true;
+                _progressTimer.Start();
+                UpdatePlayPauseIcon();
+                PlayerStateChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
 
         /// <summary>
@@ -726,20 +814,395 @@ namespace XFiles.Controls
                 VuMeter.DetachService();
 #endif
             }
-            else
+            else if (!_videoHandedOff)
             {
-                Player.Pause();
-                Player.Source = null;
+                ReleaseVideoSource();
             }
+            _desiredPlaying = false;
             _metadataCts?.Cancel();
             _metadataCts = null;
             _currentFilePath = null;
             _currentMetadataKey = null;
         }
 
+        private void ReleaseVideoSource()
+        {
+            if (_sharedVideoPlayer == null) return;
+            var oldItem = _currentPlaybackItem;
+            _currentPlaybackItem = null;
+            _videoOpened = false;
+            try
+            {
+                _sharedVideoPlayer.Pause();
+                if (_sharedVideoPlayer.Source != null)
+                    _sharedVideoPlayer.Source = null;
+            }
+            catch (Exception ex)
+            {
+                Log.Dbg("MediaPreviewControl.ReleaseVideoSource: {Error}", ex.Message);
+            }
+            try { oldItem?.Source?.Dispose(); } catch { }
+        }
+
+        public sealed class VideoHandoffState
+        {
+            public MediaPlayer Player;
+            public MediaPlaybackItem PlaybackItem;
+            public bool WasPlaying;
+            public bool IsOpened;
+            public string FilePath;
+            public string NetworkShare;
+            public string NetworkPath;
+            public IDisposable RemoteStreamOwnership;
+        }
+
+        public bool CanHandoffLocalVideo(string filePath)
+        {
+            if (_isAudioMode || _videoHandedOff || string.IsNullOrEmpty(filePath)) return false;
+            if (_currentPlaybackItem == null || _sharedVideoPlayer?.Source == null) return false;
+            return string.Equals(_currentFilePath, filePath, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public bool CanHandoffNetworkVideo(string share, string path)
+        {
+            if (_isAudioMode || _videoHandedOff) return false;
+            if (_currentPlaybackItem == null || _sharedVideoPlayer?.Source == null) return false;
+            return IsNetworkFileLoaded(share, path);
+        }
+
+        /// <summary>
+        /// Transfers the live MediaPlayer + active decoder directly to fullscreen
+        /// WITHOUT pausing, stopping, seeking, or closing the file/SMB stream (0 ms handoff).
+        /// </summary>
+        public VideoHandoffState DetachVideoForFullscreenHandoff()
+        {
+            Log.Info("MediaPreviewControl.DetachVideoForFullscreenHandoff: live handoff (playing={Playing}, opened={Opened})",
+                _isPlaying || _desiredPlaying, _videoOpened);
+
+            var state = new VideoHandoffState
+            {
+                Player = _sharedVideoPlayer,
+                PlaybackItem = _currentPlaybackItem,
+                WasPlaying = _isPlaying || _desiredPlaying,
+                IsOpened = _videoOpened,
+                FilePath = _currentFilePath,
+                NetworkShare = _currentNetworkShare,
+                NetworkPath = _currentNetworkPath,
+                RemoteStreamOwnership = _currentRemoteStream
+            };
+
+            _currentRemoteStream = null;
+            _currentPlaybackItem = null;
+            _videoHandedOff = true;
+            _loadGeneration++;
+            _progressTimer.Stop();
+            SetLoadingState(false);
+
+            _sharedVideoPlayer.MediaOpened -= OnMediaPlayerOpened;
+            _sharedVideoPlayer.MediaEnded -= OnMediaPlayerEnded;
+            _sharedVideoPlayer.MediaFailed -= OnMediaPlayerFailed;
+            MediaPlayerElementControl.SetMediaPlayer(null);
+
+            _isPlaying = false;
+            _desiredPlaying = false;
+            UpdatePlayPauseIcon();
+            PlayerStateChanged?.Invoke(this, EventArgs.Empty);
+            return state;
+        }
+
+        /// <summary>
+        /// Detaches the shared MediaPlayer for a cold fullscreen open (clears any previous
+        /// preview source first so both views always share a single MediaPlayer instance).
+        /// </summary>
+        public MediaPlayer DetachVideoPlayerForColdFullscreen()
+        {
+            if (!_videoHandedOff)
+            {
+                Stop();
+                _sharedVideoPlayer.MediaOpened -= OnMediaPlayerOpened;
+                _sharedVideoPlayer.MediaEnded -= OnMediaPlayerEnded;
+                _sharedVideoPlayer.MediaFailed -= OnMediaPlayerFailed;
+                MediaPlayerElementControl.SetMediaPlayer(null);
+                _videoHandedOff = true;
+            }
+            return _sharedVideoPlayer;
+        }
+
+        /// <summary>
+        /// Re-attaches the live shared MediaPlayer back from fullscreen to the embedded
+        /// preview surface WITHOUT pausing, stopping, seeking, or re-opening the media.
+        /// </summary>
+        public void AttachVideoFromFullscreenHandoff(
+            MediaPlaybackItem playbackItem,
+            string filePath,
+            string networkShare,
+            string networkPath,
+            IDisposable remoteStream,
+            bool isPlaying)
+        {
+            Log.Info("MediaPreviewControl.AttachVideoFromFullscreenHandoff: live reverse handoff (playing={Playing}, net={IsNet})",
+                isPlaying, !string.IsNullOrEmpty(networkPath));
+
+            _loadGeneration++;
+            _metadataCts?.Cancel();
+            _metadataCts = null;
+            _pendingSeekPosition = TimeSpan.Zero;
+            _pendingAutoPlay = false;
+
+            if (_isAudioMode && _ownsAudioService)
+            {
+                AudioLevelService.Instance.MediaOpened -= OnAudioMediaOpened;
+                AudioLevelService.Instance.MediaEnded -= OnAudioMediaEnded;
+                AudioLevelService.Instance.MediaFailed -= OnAudioMediaFailed;
+                AudioLevelService.Instance.Stop();
+                _ownsAudioService = false;
+#if AUDIO_ANALYSIS
+                VuMeter.DetachService();
+#endif
+            }
+
+            DisposeCurrentRemoteStream();
+            _currentRemoteStream = remoteStream;
+            _currentPlaybackItem = playbackItem;
+            _currentFilePath = filePath;
+            _currentMetadataKey = filePath;
+            _currentSourceUri = !string.IsNullOrEmpty(filePath) && Uri.TryCreate(filePath, UriKind.Absolute, out var uri)
+                ? uri : null;
+            _currentNetworkShare = networkShare;
+            _currentNetworkPath = networkPath;
+            _isAudioMode = false;
+            _videoHandedOff = false;
+            _videoOpened = true;
+            _hasEnded = false;
+            AudioInfoPanel.Visibility = Visibility.Collapsed;
+            SetLoadingState(false);
+
+            _sharedVideoPlayer.MediaOpened -= OnMediaPlayerOpened;
+            _sharedVideoPlayer.MediaEnded -= OnMediaPlayerEnded;
+            _sharedVideoPlayer.MediaFailed -= OnMediaPlayerFailed;
+            _sharedVideoPlayer.MediaOpened += OnMediaPlayerOpened;
+            _sharedVideoPlayer.MediaEnded += OnMediaPlayerEnded;
+            _sharedVideoPlayer.MediaFailed += OnMediaPlayerFailed;
+            MediaPlayerElementControl.SetMediaPlayer(_sharedVideoPlayer);
+
+            _isPlaying = isPlaying;
+            _desiredPlaying = isPlaying;
+            UpdatePlayPauseIcon();
+            Visibility = Visibility.Visible;
+            UpdateProgress();
+            EnumeratePreviewTracks();
+            if (_isPlaying)
+                _progressTimer.Start();
+            else
+                _progressTimer.Stop();
+
+            PlayerStateChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        /// <summary>
+        /// Reclaims the shared MediaPlayer after fullscreen closes without restoring a video.
+        /// </summary>
+        public void ReclaimSharedVideoPlayer()
+        {
+            if (!_videoHandedOff) return;
+            _videoHandedOff = false;
+            _videoOpened = false;
+            _sharedVideoPlayer.MediaOpened -= OnMediaPlayerOpened;
+            _sharedVideoPlayer.MediaEnded -= OnMediaPlayerEnded;
+            _sharedVideoPlayer.MediaFailed -= OnMediaPlayerFailed;
+            _sharedVideoPlayer.MediaOpened += OnMediaPlayerOpened;
+            _sharedVideoPlayer.MediaEnded += OnMediaPlayerEnded;
+            _sharedVideoPlayer.MediaFailed += OnMediaPlayerFailed;
+            MediaPlayerElementControl.SetMediaPlayer(_sharedVideoPlayer);
+        }
+
+        public sealed class AudioHandoffState
+        {
+            public bool WasPlaying;
+            public string Title;
+            public string Artist;
+            public string Album;
+            public ImageSource AlbumArt;
+            public bool HasAlbumArt;
+            public string ChiptuneSource;
+            public int ChiptuneTrack;
+            public int ChiptuneTrackCount;
+            public IDisposable RemoteStreamOwnership;
+        }
+
+        /// <summary>
+        /// True when the inline preview already has this exact local/chiptune audio track
+        /// loaded on AudioLevelService.Instance so fullscreen can take over with zero gap.
+        /// </summary>
+        public bool CanHandoffLocalAudio(string filePath, int chiptuneTrack = -1)
+        {
+            if (!_isAudioMode || !_ownsAudioService || _isLoadingPlayback || string.IsNullOrEmpty(filePath))
+                return false;
+            if (!AudioLevelService.Instance.IsGraphLive || !AudioLevelService.Instance.IsFileLoaded)
+                return false;
+            if (!string.Equals(_lastLoadedSource, filePath, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (chiptuneTrack >= 0 && _lastLoadedTrack != chiptuneTrack)
+                return false;
+            return true;
+        }
+
+        /// <summary>
+        /// True when the inline preview already has this exact remote network audio stream
+        /// loaded on AudioLevelService.Instance so fullscreen can take over with zero reconnect.
+        /// </summary>
+        public bool CanHandoffNetworkAudio(string share, string path)
+        {
+            if (!_isAudioMode || !_ownsAudioService || _isLoadingPlayback)
+                return false;
+            if (!AudioLevelService.Instance.IsGraphLive || !AudioLevelService.Instance.IsFileLoaded)
+                return false;
+            return IsNetworkFileLoaded(share, path);
+        }
+
+        /// <summary>
+        /// Transfers live AudioLevelService ownership + already-loaded metadata/album art
+        /// to the fullscreen player WITHOUT stopping or tearing down the AudioGraph.
+        /// </summary>
+        public AudioHandoffState DetachForFullscreenHandoff()
+        {
+            Log.Info("MediaPreviewControl.DetachForFullscreenHandoff: live handoff (playing={Playing})",
+                AudioLevelService.Instance.IsPlaying);
+
+            var state = new AudioHandoffState
+            {
+                WasPlaying = AudioLevelService.Instance.IsPlaying,
+                Title = TitleText?.Text ?? "",
+                Artist = ArtistText?.Visibility == Visibility.Visible ? (ArtistText.Text ?? "") : "",
+                Album = AlbumText?.Visibility == Visibility.Visible ? (AlbumText.Text ?? "") : "",
+                AlbumArt = AlbumArtImage?.Source,
+                HasAlbumArt = AlbumArtBorder?.Visibility == Visibility.Visible && AlbumArtImage?.Source != null,
+                ChiptuneSource = _chiptuneSource,
+                ChiptuneTrack = _chiptuneTrack,
+                ChiptuneTrackCount = Math.Max(1, _chiptuneTrackCount),
+                RemoteStreamOwnership = _currentRemoteStream
+            };
+
+            // Transfer remote stream ownership so Stop() won't close the live stream.
+            _currentRemoteStream = null;
+            _loadGeneration++;
+            _ownedAudioGen = -1;
+            _progressTimer.Stop();
+            _metadataCts?.Cancel();
+            _metadataCts = null;
+
+            AudioLevelService.Instance.MediaOpened -= OnAudioMediaOpened;
+            AudioLevelService.Instance.MediaEnded -= OnAudioMediaEnded;
+            AudioLevelService.Instance.MediaFailed -= OnAudioMediaFailed;
+#if AUDIO_ANALYSIS
+            VuMeter.DetachService();
+#endif
+            _ownsAudioService = false;
+            _isPlaying = false;
+            UpdatePlayPauseIcon();
+            PlayerStateChanged?.Invoke(this, EventArgs.Empty);
+            return state;
+        }
+
+        /// <summary>
+        /// Takes ownership of the already-live AudioLevelService playback back from
+        /// fullscreen audio WITHOUT stopping or tearing down the AudioGraph (zero gap).
+        /// </summary>
+        public void AttachFromFullscreenHandoff(
+            string filePath, string networkShare, string networkPath, AudioHandoffState handoff)
+        {
+            if (handoff == null) return;
+            Log.Info("MediaPreviewControl.AttachFromFullscreenHandoff: live reverse handoff (playing={Playing}, net={IsNet})",
+                AudioLevelService.Instance.IsPlaying, !string.IsNullOrEmpty(networkPath));
+
+            _loadGeneration++;
+            _ownedAudioGen = _loadGeneration;
+            _metadataCts?.Cancel();
+            _metadataCts = null;
+            _pendingSeekPosition = TimeSpan.Zero;
+            _pendingAutoPlay = false;
+
+            if (!_isAudioMode && Player?.Source != null)
+            {
+                Player.Pause();
+                Player.Source = null;
+            }
+            DisposeCurrentRemoteStream();
+            _currentRemoteStream = handoff.RemoteStreamOwnership;
+
+            _currentNetworkShare = networkShare;
+            _currentNetworkPath = networkPath;
+            _currentFilePath = filePath;
+            _currentMetadataKey = !string.IsNullOrEmpty(filePath) ? filePath : handoff.Title;
+            _currentSourceUri = null;
+            _isAudioMode = true;
+            _ownsAudioService = true;
+            _hasEnded = false;
+            SetLoadingState(false);
+
+            _chiptuneSource = handoff.ChiptuneSource;
+            _chiptuneTrack = handoff.ChiptuneTrack;
+            _chiptuneTrackCount = Math.Max(1, handoff.ChiptuneTrackCount);
+            _lastLoadedSource = !string.IsNullOrEmpty(handoff.ChiptuneSource) ? handoff.ChiptuneSource : filePath;
+            _lastLoadedTrack = !string.IsNullOrEmpty(handoff.ChiptuneSource) ? handoff.ChiptuneTrack : -1;
+
+            AudioInfoPanel.Visibility = Visibility.Visible;
+            TitleText.Text = !string.IsNullOrEmpty(handoff.Title)
+                ? handoff.Title
+                : (!string.IsNullOrEmpty(filePath) ? GetDisplayName(filePath) : "Remote track");
+            ArtistText.Text = handoff.Artist ?? "";
+            ArtistText.Visibility = string.IsNullOrEmpty(handoff.Artist) ? Visibility.Collapsed : Visibility.Visible;
+            AlbumText.Text = handoff.Album ?? "";
+            AlbumText.Visibility = string.IsNullOrEmpty(handoff.Album) ? Visibility.Collapsed : Visibility.Visible;
+
+            if (handoff.HasAlbumArt && handoff.AlbumArt != null)
+            {
+                AlbumArtImage.Source = handoff.AlbumArt;
+                AlbumArtBorder.Visibility = Visibility.Visible;
+                DefaultArtPanel.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                AlbumArtImage.Source = null;
+                AlbumArtBorder.Visibility = Visibility.Collapsed;
+                DefaultArtPanel.Visibility = Visibility.Visible;
+            }
+
+            AudioLevelService.Instance.MediaOpened -= OnAudioMediaOpened;
+            AudioLevelService.Instance.MediaOpened += OnAudioMediaOpened;
+            AudioLevelService.Instance.MediaEnded -= OnAudioMediaEnded;
+            AudioLevelService.Instance.MediaEnded += OnAudioMediaEnded;
+            AudioLevelService.Instance.MediaFailed -= OnAudioMediaFailed;
+            AudioLevelService.Instance.MediaFailed += OnAudioMediaFailed;
+#if AUDIO_ANALYSIS
+            VuMeter.AttachService(AudioLevelService.Instance);
+#endif
+            _isPlaying = AudioLevelService.Instance.IsPlaying;
+            UpdatePlayPauseIcon();
+            Visibility = Visibility.Visible;
+            UpdateProgress();
+            if (_isPlaying)
+                _progressTimer.Start();
+            else
+                _progressTimer.Stop();
+
+            PlayerStateChanged?.Invoke(this, EventArgs.Empty);
+        }
+
         public void Stop()
 		{
 			_loadGeneration++;
+			// Fast path: HideAllPreviewPanels calls Stop() on selection changes.
+			// When no media is loaded or playing, skip WinRT MediaPlayer COM calls,
+			// XAML mutations, and PlayerStateChanged dispatch to keep D-pad instant.
+			if (!_isPlaying && !_isAudioMode && !_ownsAudioService
+				&& _currentSourceUri == null && _currentFilePath == null
+				&& _currentRemoteStream == null && _metadataCts == null
+				&& Visibility == Visibility.Collapsed && Player?.Source == null)
+			{
+				return;
+			}
+
 			SetLoadingState(false);
 			_ownedAudioGen = -1;
 			_progressTimer.Stop();
@@ -759,10 +1222,9 @@ namespace XFiles.Controls
 				VuMeter.DetachService();
 #endif
 			}
-			else
+			else if (!_videoHandedOff)
 			{
-				Player.Pause();
-				Player.Source = null;
+				ReleaseVideoSource();
 			}
 			DisposeCurrentRemoteStream();
             _currentSourceUri = null;
@@ -770,7 +1232,10 @@ namespace XFiles.Controls
             _currentMetadataKey = null;
             _currentNetworkShare = null;
             _currentNetworkPath = null;
+            _pendingSeekPosition = TimeSpan.Zero;
+            _pendingAutoPlay = false;
             _isPlaying = false;
+            _desiredPlaying = false;
             _isAudioMode = false;
             UpdatePlayPauseIcon();
             ClearMetadata();
@@ -870,17 +1335,21 @@ namespace XFiles.Controls
             }
             else
             {
-                if (Player.Source == null) return;
+                if (_videoHandedOff || Player?.Source == null) return;
                 if (_isPlaying)
                 {
                     Player.Pause();
                     _isPlaying = false;
+                    _desiredPlaying = false;
+                    SetLoadingState(false);
                 }
                 else
                 {
-                    Player.Play();
                     _hasEnded = false;
                     _isPlaying = true;
+                    _desiredPlaying = true;
+                    if (!_videoOpened) SetLoadingState(true);
+                    Player.Play();
                 }
             }
 
@@ -1054,9 +1523,31 @@ namespace XFiles.Controls
         {
             await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
-                Log.Verb("Media opened: {Duration}", Session.NaturalDuration);
+                if (_videoHandedOff) return;
+                var session = Session;
+                if (session == null) return;
+                _videoOpened = true;
+                SetLoadingState(false);
+                Log.Verb("Media opened: {Duration} desiredPlay={Desired}", session.NaturalDuration, _desiredPlaying);
 
-                _isPlaying = Session.PlaybackState == Windows.Media.Playback.MediaPlaybackState.Playing;
+                if (_pendingSeekPosition > TimeSpan.Zero)
+                {
+                    session.Position = _pendingSeekPosition;
+                    _pendingSeekPosition = TimeSpan.Zero;
+                    Log.Verb("MediaPreviewControl.OnMediaPlayerOpened: restored position {Pos}", session.Position);
+                }
+
+                if (_pendingAutoPlay || _desiredPlaying)
+                {
+                    _pendingAutoPlay = false;
+                    if (session.PlaybackState != Windows.Media.Playback.MediaPlaybackState.Playing)
+                        Player.Play();
+                    _isPlaying = true;
+                }
+                else
+                {
+                    _isPlaying = session.PlaybackState == Windows.Media.Playback.MediaPlaybackState.Playing;
+                }
 
                 UpdatePlayPauseIcon();
                 if (_isPlaying)
@@ -1228,11 +1719,18 @@ namespace XFiles.Controls
         {
             _progressTimer.Stop();
             _progressTimer.Tick -= OnProgressTimerTick;
-            Player.MediaOpened -= OnMediaPlayerOpened;
-            Player.MediaEnded -= OnMediaPlayerEnded;
-            Player.MediaFailed -= OnMediaPlayerFailed;
+            if (_sharedVideoPlayer != null)
+            {
+                _sharedVideoPlayer.MediaOpened -= OnMediaPlayerOpened;
+                _sharedVideoPlayer.MediaEnded -= OnMediaPlayerEnded;
+                _sharedVideoPlayer.MediaFailed -= OnMediaPlayerFailed;
+                MediaPlayerElementControl.SetMediaPlayer(null);
+                try { _sharedVideoPlayer.Dispose(); } catch { }
+                _sharedVideoPlayer = null;
+            }
             _currentPlaybackItem?.Source?.Dispose();
             _currentPlaybackItem = null;
+            DisposeCurrentRemoteStream();
             _metadataCts?.Cancel();
             _metadataCts?.Dispose();
             _metadataCts = null;

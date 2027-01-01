@@ -43,23 +43,160 @@ namespace XFiles.Controls
             await System.Threading.Tasks.Task.CompletedTask;
         }
 
+        private MediaPlayer _activeFsVideoPlayer;
+        private IDisposable _fsOwnedVideoRemoteStream;
+        private bool _fsExternalSubsAttached;
+        private int _fsVideoGen;
+        private static readonly Dictionary<string, Windows.UI.Xaml.Media.Imaging.BitmapImage> _osdIconCache =
+            new Dictionary<string, Windows.UI.Xaml.Media.Imaging.BitmapImage>(StringComparer.OrdinalIgnoreCase);
+
+        private static Windows.UI.Xaml.Media.Imaging.BitmapImage GetCachedOsdIcon(string uriString)
+        {
+            if (string.IsNullOrEmpty(uriString)) return null;
+            if (!_osdIconCache.TryGetValue(uriString, out var img))
+            {
+                img = new Windows.UI.Xaml.Media.Imaging.BitmapImage(new Uri(uriString));
+                _osdIconCache[uriString] = img;
+            }
+            return img;
+        }
+
+        private void DisposeFsOwnedVideoRemoteStream()
+        {
+            if (_fsOwnedVideoRemoteStream != null)
+            {
+                try { _fsOwnedVideoRemoteStream.Dispose(); } catch { }
+                _fsOwnedVideoRemoteStream = null;
+            }
+        }
+
+        private void ShowVideoFullscreenPanelSmoothly(bool wasAlreadyFullscreen)
+        {
+            VideoFullScreenPanel.Visibility = Visibility.Visible;
+            if (wasAlreadyFullscreen)
+            {
+                VideoFullScreenPanel.Opacity = 1.0;
+                return;
+            }
+            VideoFullScreenPanel.Opacity = 0.0;
+            var sb = new Storyboard();
+            var anim = new DoubleAnimation
+            {
+                From = 0.0,
+                To = 1.0,
+                Duration = new Duration(TimeSpan.FromMilliseconds(140)),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            Storyboard.SetTarget(anim, VideoFullScreenPanel);
+            Storyboard.SetTargetProperty(anim, "Opacity");
+            sb.Children.Add(anim);
+            sb.Begin();
+        }
+
+        /// <summary>
+        /// Zero-gap live handoff of an already-loaded/playing embedded video (local or SMB)
+        /// directly into fullscreen via shared MediaPlayer.SetMediaPlayer — zero decoder
+        /// restart, zero seek stall, zero SMB reconnect.
+        /// </summary>
+        public void ShowVideoFullscreenHandoff(string localPath, long locationId = 0, string share = null, string networkPath = null)
+        {
+            int vgen = ++_fsVideoGen;
+            var handoff = MediaPreview.DetachVideoForFullscreenHandoff();
+            DisposeFsOwnedVideoRemoteStream();
+
+            _activeFsVideoPlayer = handoff.Player;
+            _fsPlaybackItem = handoff.PlaybackItem;
+            _fsOwnedVideoRemoteStream = handoff.RemoteStreamOwnership;
+            _fsVideoPath = localPath;
+            _fsIsNetwork = !string.IsNullOrEmpty(networkPath);
+            _fsNetworkLocationId = locationId;
+            _fsNetworkShare = share;
+            _fsNetworkPath = networkPath;
+            _fsSubtitles = new List<SubtitleTrack>();
+            _fsSelectedSubtitleIndex = -1;
+            _fsSelectedAudioIndex = 0;
+            _fsAudioTracks = new List<AudioTrackInfo>();
+            _fsExternalSubsAttached = false;
+            _fsPendingPosition = TimeSpan.Zero;
+
+            _activeFsVideoPlayer.MediaOpened -= OnFsVideoMediaOpened;
+            _activeFsVideoPlayer.MediaEnded -= OnFsVideoMediaEnded;
+            _activeFsVideoPlayer.MediaOpened += OnFsVideoMediaOpened;
+            _activeFsVideoPlayer.MediaEnded += OnFsVideoMediaEnded;
+
+            VideoFullScreenPlayer.SetMediaPlayer(_activeFsVideoPlayer);
+            _activeFsVideoPlayer.Volume = _fsVolume;
+            if (!handoff.WasPlaying)
+                _activeFsVideoPlayer.Play();
+
+            _fsVideoPlaying = true;
+            FSPlayPauseIcon.Glyph = "\uE769";
+            FSVolumeText.Text = $"Vol {(int)(_fsVolume * 100)}%";
+            if (handoff.IsOpened)
+                EnumerateAllTracks();
+
+            _fullscreenProgressTimer.Start();
+            ShowVideoFullscreenPanelSmoothly(wasAlreadyFullscreen: false);
+            ShowFsControls();
+            UpdateMediaPlayerFocusUI();
+            UpdateDisplayRequest();
+            UpdateBgmDucking();
+            ShowFsOsd("PLAY", "ms-appx:///Assets/Views/MillerColumnsPage/osd/osd-play-48.png");
+            Log.Info("ShowVideoFullscreenHandoff: instant live video handoff (net={IsNet})", _fsIsNetwork);
+
+            // Detect external subtitles off the UI thread (zero stall on transition).
+            if (!string.IsNullOrEmpty(localPath))
+            {
+                _ = Task.Run(() => SubtitleDetector.FindExternalSubtitles(localPath)).ContinueWith(t =>
+                {
+                    if (t.IsFaulted || t.Result == null || t.Result.Count == 0) return;
+                    _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
+                    {
+                        if (vgen != _fsVideoGen || VideoFullScreenPanel.Visibility != Visibility.Visible) return;
+                        // Prepend external subs (avoiding duplicates) so they appear in Track Menu.
+                        foreach (var sub in t.Result)
+                        {
+                            if (!_fsSubtitles.Any(s => s.IsExternal && string.Equals(s.FilePath, sub.FilePath, StringComparison.OrdinalIgnoreCase)))
+                                _fsSubtitles.Add(sub);
+                        }
+                        Log.Dbg("ShowVideoFullscreenHandoff: discovered {Count} external subs asynchronously", t.Result.Count);
+                    });
+                });
+            }
+        }
+
         public async Task ShowMediaFullscreenAsync(Uri source, bool isVideo, TimeSpan position)
         {
             if (!isVideo) return;
 
-            // Always stop preview before fullscreen — idempotent, safe if already stopped
-            if (_isMediaPlayerActive) { MediaPreview.StopPlayer(); UpdateMediaPlayerFocusUI(); }
+            bool wasAlreadyFullscreen = VideoFullScreenPanel.Visibility == Visibility.Visible;
+            int vgen = ++_fsVideoGen;
+            string localPath = source.LocalPath;
 
-            _fsVideoPath = source.LocalPath;
+            // Fast zero-gap path when the embedded player already has this exact video loaded.
+            if (!wasAlreadyFullscreen && MediaPreview.CanHandoffLocalVideo(localPath))
+            {
+                ShowVideoFullscreenHandoff(localPath);
+                return;
+            }
+
+            // Detect external subtitles off the UI thread (never block UI on disk enumeration).
+            var detectedSubs = await Task.Run(() => SubtitleDetector.FindExternalSubtitles(localPath));
+            if (vgen != _fsVideoGen) return;
+
+            var player = _activeFsVideoPlayer ?? MediaPreview.DetachVideoPlayerForColdFullscreen();
+            DisposeFsOwnedVideoRemoteStream();
+
+            _activeFsVideoPlayer = player;
+            _fsVideoPath = localPath;
             _fsIsNetwork = false;
             _fsNetworkPath = null;
-
-            // Detect external subtitles (VLC-style same-name matching)
-            _fsSubtitles = SubtitleDetector.FindExternalSubtitles(_fsVideoPath);
+            _fsSubtitles = detectedSubs ?? new List<SubtitleTrack>();
             _fsSelectedSubtitleIndex = -1;
             _fsSelectedAudioIndex = 0;
             _fsAudioTracks = new List<AudioTrackInfo>();
             _fsSuppressTrackEvent = false;
+            _fsExternalSubsAttached = _fsSubtitles.Count > 0;
 
             // Build MediaSource with external subtitle tracks
             var mediaSource = Windows.Media.Core.MediaSource.CreateFromUri(source);
@@ -77,28 +214,31 @@ namespace XFiles.Controls
                 }
             }
 
-            // Create MediaPlaybackItem so we can access TimedMetadataTracks and AudioTracks later
+            var oldSource = _fsPlaybackItem?.Source;
             _fsPlaybackItem = new Windows.Media.Playback.MediaPlaybackItem(mediaSource);
-            FsVideoPlayer.Source = _fsPlaybackItem;
+            player.MediaOpened -= OnFsVideoMediaOpened;
+            player.MediaEnded -= OnFsVideoMediaEnded;
+            player.Source = _fsPlaybackItem;
+            try { oldSource?.Dispose(); } catch { }
 
-            // Subscribe to MediaOpened to enumerate tracks after source is ready
-            FsVideoPlayer.MediaOpened += OnFsVideoMediaOpened;
-            FsVideoPlayer.MediaEnded += OnFsVideoMediaEnded;
+            VideoFullScreenPlayer.SetMediaPlayer(player);
+            player.MediaOpened += OnFsVideoMediaOpened;
+            player.MediaEnded += OnFsVideoMediaEnded;
 
-            FsVideoSession.Position = position;
-            FsVideoPlayer.Volume = _fsVolume;
-            FsVideoPlayer.Play();
+            _fsPendingPosition = position;
+            player.Volume = _fsVolume;
+            player.Play();
             _fsVideoPlaying = true;
             FSPlayPauseIcon.Glyph = "\uE769";
             FSVolumeText.Text = $"Vol {(int)(_fsVolume * 100)}%";
             _fullscreenProgressTimer.Start();
-            VideoFullScreenPanel.Visibility = Visibility.Visible;
+            ShowVideoFullscreenPanelSmoothly(wasAlreadyFullscreen);
             ShowFsControls();
+            UpdateMediaPlayerFocusUI();
             UpdateDisplayRequest();
             UpdateBgmDucking();
             ShowFsOsd("PLAY", "ms-appx:///Assets/Views/MillerColumnsPage/osd/osd-play-48.png");
             Log.Info("ShowMediaFullscreenAsync: started fullscreen video at {Position}, {SubCount} external subs", position, _fsSubtitles.Count);
-            await System.Threading.Tasks.Task.CompletedTask;
         }
 
         /// <summary>
@@ -111,8 +251,14 @@ namespace XFiles.Controls
             long locationId = 0, string share = null, string path = null,
             TimeSpan position = default)
         {
-            if (_isMediaPlayerActive) { MediaPreview.StopPlayer(); UpdateMediaPlayerFocusUI(); }
+            bool wasAlreadyFullscreen = VideoFullScreenPanel.Visibility == Visibility.Visible;
+            ++_fsVideoGen;
 
+            var player = _activeFsVideoPlayer ?? MediaPreview.DetachVideoPlayerForColdFullscreen();
+            DisposeFsOwnedVideoRemoteStream();
+
+            _activeFsVideoPlayer = player;
+            _fsOwnedVideoRemoteStream = stream as IDisposable;
             _fsVideoPath = null;
             _fsIsNetwork = path != null;
             _fsNetworkLocationId = locationId;
@@ -123,24 +269,31 @@ namespace XFiles.Controls
             _fsSelectedAudioIndex = 0;
             _fsAudioTracks = new List<AudioTrackInfo>();
             _fsSuppressTrackEvent = false;
+            _fsExternalSubsAttached = false;
 
             var mediaSource = Windows.Media.Core.MediaSource.CreateFromStream(stream, mimeType);
 
+            var oldSource = _fsPlaybackItem?.Source;
             _fsPlaybackItem = new Windows.Media.Playback.MediaPlaybackItem(mediaSource);
-            FsVideoPlayer.Source = _fsPlaybackItem;
+            player.MediaOpened -= OnFsVideoMediaOpened;
+            player.MediaEnded -= OnFsVideoMediaEnded;
+            player.Source = _fsPlaybackItem;
+            try { oldSource?.Dispose(); } catch { }
 
-            FsVideoPlayer.MediaOpened += OnFsVideoMediaOpened;
-            FsVideoPlayer.MediaEnded += OnFsVideoMediaEnded;
+            VideoFullScreenPlayer.SetMediaPlayer(player);
+            player.MediaOpened += OnFsVideoMediaOpened;
+            player.MediaEnded += OnFsVideoMediaEnded;
 
             _fsPendingPosition = position;
-            FsVideoPlayer.Volume = _fsVolume;
-            FsVideoPlayer.Play();
+            player.Volume = _fsVolume;
+            player.Play();
             _fsVideoPlaying = true;
             FSPlayPauseIcon.Glyph = "\uE769";
             FSVolumeText.Text = $"Vol {(int)(_fsVolume * 100)}%";
             _fullscreenProgressTimer.Start();
-            VideoFullScreenPanel.Visibility = Visibility.Visible;
+            ShowVideoFullscreenPanelSmoothly(wasAlreadyFullscreen);
             ShowFsControls();
+            UpdateMediaPlayerFocusUI();
             UpdateDisplayRequest();
             UpdateBgmDucking();
             ShowFsOsd("PLAY", "ms-appx:///Assets/Views/MillerColumnsPage/osd/osd-play-48.png");
@@ -214,7 +367,7 @@ namespace XFiles.Controls
 
         private void NavigateFullscreenVideo(int direction)
         {
-            if (string.IsNullOrEmpty(_fsVideoPath) || _navigator.Current == null) return;
+            if (_navigator.Current == null) return;
 
             // Remote (SMB) fullscreen video: navigate the network list instead of local paths.
             if (_fsIsNetwork)
@@ -222,6 +375,8 @@ namespace XFiles.Controls
                 NavigateFullscreenVideoNetwork(direction);
                 return;
             }
+
+            if (string.IsNullOrEmpty(_fsVideoPath)) return;
 
             var videoFiles = _navigator.Current.Entries
                 .Where(e => !e.IsDirectory && FilePreviewService.IsVideoFile(System.IO.Path.GetExtension(e.Name)))
@@ -340,23 +495,70 @@ namespace XFiles.Controls
 
                 if (track.IsExternal && _fsPlaybackItem != null)
                 {
+                    // If this playback item came from a zero-gap live handoff without external
+                    // subtitle sources attached yet, attach them on demand at current position.
+                    if (!_fsExternalSubsAttached && !string.IsNullOrEmpty(_fsVideoPath) && _activeFsVideoPlayer != null)
+                    {
+                        var pos = FsVideoSession?.Position ?? TimeSpan.Zero;
+                        bool playing = _fsVideoPlaying;
+                        var mediaSource = Windows.Media.Core.MediaSource.CreateFromUri(new Uri(_fsVideoPath));
+                        foreach (var sub in _fsSubtitles.Where(s => s.IsExternal))
+                        {
+                            try
+                            {
+                                var tts = TimedTextSource.CreateFromUri(new Uri(sub.FilePath));
+                                tts.Resolved += OnExternalSubtitleResolved;
+                                mediaSource.ExternalTimedTextSources.Add(tts);
+                            }
+                            catch (Exception ex)
+                            {
+                                Log.Warn("OnVideoSubtitleSelected: failed to attach subtitle '{Path}'", sub.FilePath, ex);
+                            }
+                        }
+                        var oldSrc = _fsPlaybackItem.Source;
+                        _fsPlaybackItem = new Windows.Media.Playback.MediaPlaybackItem(mediaSource);
+                        _fsExternalSubsAttached = true;
+                        _fsPendingPosition = pos;
+                        _activeFsVideoPlayer.Source = _fsPlaybackItem;
+                        try { oldSrc?.Dispose(); } catch { }
+                        if (playing) _activeFsVideoPlayer.Play();
+                        // Enable requested external subtitle once resolved
+                        var requestedTrack = track;
+                        _activeFsVideoPlayer.MediaOpened += OnDeferredExternalSubOpened;
+                        void OnDeferredExternalSubOpened(MediaPlayer s, object a)
+                        {
+                            s.MediaOpened -= OnDeferredExternalSubOpened;
+                            _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () => OnVideoSubtitleSelected(this, requestedTrack));
+                        }
+                        ShowFsOsd($"Sub: {track.GetDisplayName()}");
+                        return;
+                    }
+
+                    int embeddedSubCount = _fsSubtitles.Count(s => !s.IsExternal && s.EmbeddedIndex >= 0);
+                    int targetExternalRank = 0;
+                    foreach (var s in _fsSubtitles)
+                    {
+                        if (!s.IsExternal) continue;
+                        if (string.Equals(s.FilePath, track.FilePath, StringComparison.OrdinalIgnoreCase)) break;
+                        targetExternalRank++;
+                    }
+
+                    int seenSubs = 0;
                     for (uint i = 0; i < _fsPlaybackItem.TimedMetadataTracks.Count; i++)
                     {
                         var ttTrack = _fsPlaybackItem.TimedMetadataTracks[(int)i];
                         if (ttTrack.TimedMetadataKind == TimedMetadataKind.Subtitle)
                         {
-                            int externalIndex = _fsSubtitles.FindIndex(s => s.IsExternal && s.FilePath == track.FilePath);
-                            int trackIndex = externalIndex >= 0 ? externalIndex : (int)i;
-
-                            if (trackIndex == (int)i)
+                            if (seenSubs == embeddedSubCount + targetExternalRank)
                             {
                                 _fsPlaybackItem.TimedMetadataTracks.SetPresentationMode(i,
                                     TimedMetadataTrackPresentationMode.PlatformPresented);
                                 _fsSelectedSubtitleIndex = _fsSubtitles.IndexOf(track);
                                 ShowFsOsd($"Sub: {track.GetDisplayName()}");
-                                Log.Info("OnVideoSubtitleSelected: enabled external subtitle '{Name}'", track.GetDisplayName());
+                                Log.Info("OnVideoSubtitleSelected: enabled external subtitle '{Name}' (track #{Idx})", track.GetDisplayName(), i);
                                 return;
                             }
+                            seenSubs++;
                         }
                     }
                 }
@@ -435,17 +637,24 @@ namespace XFiles.Controls
 
         private void CloseVideoFullScreen()
         {
+            ++_fsVideoGen;
             _fullscreenProgressTimer.Stop();
             _fsHideTimer.Stop();
             _fsOsdHideTimer.Stop();
 
-            // Save playback state before clearing
+            // Pause the shared player and hand it straight back to embedded preview
+            // at the exact paused frame (zero re-load, zero re-seek).
+            var player = _activeFsVideoPlayer;
+            var item = _fsPlaybackItem;
+            var remoteStream = _fsOwnedVideoRemoteStream;
             var restorePath = _fsVideoPath;
-            var restorePos = FsVideoSession.Position;
+            bool wasNetwork = _fsIsNetwork;
+            long netLocId = _fsNetworkLocationId;
+            string netShare = _fsNetworkShare;
+            string netPath = _fsNetworkPath;
 
-            FsVideoPlayer.Pause();
-            FsVideoPlayer.MediaEnded -= OnFsVideoMediaEnded;
-            FsVideoPlayer.Source = null;
+            _fsOwnedVideoRemoteStream = null;
+            _activeFsVideoPlayer = null;
             _fsPlaybackItem = null;
             _fsVideoPlaying = false;
             _fsSubtitles?.Clear();
@@ -454,19 +663,164 @@ namespace XFiles.Controls
             _fsSelectedAudioIndex = -1;
             _fsIsNetwork = false;
             _fsNetworkPath = null;
+            _fsVideoPath = null;
+            _fsExternalSubsAttached = false;
             VideoTrackMenuControl.Close();
             VideoFullScreenPanel.Visibility = Visibility.Collapsed;
-            Log.Info("CloseVideoFullScreen: stopped, track state cleared");
 
-            // Restore inline preview at last position
-            if (!string.IsNullOrEmpty(restorePath))
+            if (player != null)
             {
-                Log.Info("CloseVideoFullScreen: restoring inline preview at {Position}", restorePos);
-                MediaPreview.LoadFile(restorePath);
-                if (restorePos > TimeSpan.Zero)
-                    MediaPreview.SeekTo(restorePos);
+                player.Pause();
+                player.MediaOpened -= OnFsVideoMediaOpened;
+                player.MediaEnded -= OnFsVideoMediaEnded;
+                VideoFullScreenPlayer.SetMediaPlayer(null);
             }
 
+            if (item != null && (!string.IsNullOrEmpty(restorePath) || (wasNetwork && !string.IsNullOrEmpty(netPath))))
+            {
+                string displayName = !string.IsNullOrEmpty(restorePath)
+                    ? System.IO.Path.GetFileName(restorePath)
+                    : System.IO.Path.GetFileName(netPath);
+                if (wasNetwork && !string.IsNullOrEmpty(netPath))
+                {
+                    _previewNetworkLocationId = netLocId;
+                    _previewNetworkShare = netShare;
+                    _previewNetworkPath = netPath;
+                }
+                else
+                {
+                    _previewNetworkLocationId = 0;
+                    _previewNetworkShare = null;
+                    _previewNetworkPath = null;
+                }
+                ShowPreviewMediaPanelForHandoff(displayName);
+                MediaPreview.AttachVideoFromFullscreenHandoff(
+                    item, restorePath,
+                    wasNetwork ? netShare : null,
+                    wasNetwork ? netPath : null,
+                    remoteStream,
+                    isPlaying: false);
+                Log.Info("CloseVideoFullScreen: paused and handed back to embedded preview cleanly");
+            }
+            else
+            {
+                try { remoteStream?.Dispose(); } catch { }
+                MediaPreview.ReclaimSharedVideoPlayer();
+                Log.Info("CloseVideoFullScreen: stopped and reclaimed shared video player");
+            }
+
+            _isMediaPlayerActive = MediaPreview.IsPlayerActive;
+            UpdateMediaPlayerFocusUI();
+            UpdateDisplayRequest();
+            UpdateBgmDucking();
+        }
+
+        private void ShowPreviewMediaPanelForHandoff(string displayName)
+        {
+            _coverArtCts?.Cancel();
+            _mediaLoadTimer.Stop();
+            _pendingMediaPath = null;
+            _previewPanelsHidden = false;
+
+            PreviewList.Visibility = Visibility.Collapsed;
+            PreviewTextScroll.Visibility = Visibility.Collapsed;
+            PreviewCodeView.Visibility = Visibility.Collapsed;
+            PreviewImagePanel.Visibility = Visibility.Collapsed;
+            PreviewRomPanel.Visibility = Visibility.Collapsed;
+            PreviewErrorPanel.Visibility = Visibility.Collapsed;
+            PreviewUnsupportedPanel.Visibility = Visibility.Collapsed;
+            PreviewUnsupportedComment.Visibility = Visibility.Collapsed;
+            PreviewUnsupportedHint.Visibility = Visibility.Collapsed;
+            PreviewArchiveMediaPanel.Visibility = Visibility.Collapsed;
+            FavoritesGuidePanel.Visibility = Visibility.Collapsed;
+            NetworkGuidePanel.Visibility = Visibility.Collapsed;
+
+            PreviewMediaPanel.Visibility = Visibility.Visible;
+            if (!string.IsNullOrEmpty(displayName))
+                PreviewHeader.Text = displayName;
+        }
+
+        /// <summary>
+        /// X button in fullscreen video: zero-gap live handoff of the shared MediaPlayer
+        /// directly back to the embedded preview WITHOUT pausing, stopping, or seeking.
+        /// </summary>
+        private void ReturnVideoFullscreenToEmbedded()
+        {
+            if (VideoFullScreenPanel.Visibility != Visibility.Visible) return;
+
+            ++_fsVideoGen;
+            var player = _activeFsVideoPlayer;
+            var item = _fsPlaybackItem;
+            var remoteStream = _fsOwnedVideoRemoteStream;
+            var restorePath = _fsVideoPath;
+            bool wasPlaying = _fsVideoPlaying;
+            bool wasNetwork = _fsIsNetwork;
+            long netLocId = _fsNetworkLocationId;
+            string netShare = _fsNetworkShare;
+            string netPath = _fsNetworkPath;
+
+            Log.Info("ReturnVideoFullscreenToEmbedded: zero-gap live handoff (playing={Playing} net={Net})",
+                wasPlaying, wasNetwork);
+
+            _fullscreenProgressTimer.Stop();
+            _fsHideTimer.Stop();
+            _fsOsdHideTimer.Stop();
+
+            _fsOwnedVideoRemoteStream = null;
+            _activeFsVideoPlayer = null;
+            _fsPlaybackItem = null;
+            _fsVideoPlaying = false;
+            _fsSubtitles?.Clear();
+            _fsAudioTracks?.Clear();
+            _fsSelectedSubtitleIndex = -1;
+            _fsSelectedAudioIndex = -1;
+            _fsIsNetwork = false;
+            _fsNetworkPath = null;
+            _fsVideoPath = null;
+            _fsExternalSubsAttached = false;
+            VideoTrackMenuControl.Close();
+            VideoFullScreenPanel.Visibility = Visibility.Collapsed;
+
+            if (player != null)
+            {
+                player.MediaOpened -= OnFsVideoMediaOpened;
+                player.MediaEnded -= OnFsVideoMediaEnded;
+                VideoFullScreenPlayer.SetMediaPlayer(null);
+            }
+
+            if (item != null && (!string.IsNullOrEmpty(restorePath) || (wasNetwork && !string.IsNullOrEmpty(netPath))))
+            {
+                string displayName = !string.IsNullOrEmpty(restorePath)
+                    ? System.IO.Path.GetFileName(restorePath)
+                    : System.IO.Path.GetFileName(netPath);
+                if (wasNetwork && !string.IsNullOrEmpty(netPath))
+                {
+                    _previewNetworkLocationId = netLocId;
+                    _previewNetworkShare = netShare;
+                    _previewNetworkPath = netPath;
+                }
+                else
+                {
+                    _previewNetworkLocationId = 0;
+                    _previewNetworkShare = null;
+                    _previewNetworkPath = null;
+                }
+                ShowPreviewMediaPanelForHandoff(displayName);
+                MediaPreview.AttachVideoFromFullscreenHandoff(
+                    item, restorePath,
+                    wasNetwork ? netShare : null,
+                    wasNetwork ? netPath : null,
+                    remoteStream,
+                    isPlaying: wasPlaying);
+            }
+            else
+            {
+                try { remoteStream?.Dispose(); } catch { }
+                MediaPreview.ReclaimSharedVideoPlayer();
+            }
+
+            _isMediaPlayerActive = MediaPreview.IsPlayerActive;
+            UpdateMediaPlayerFocusUI();
             UpdateDisplayRequest();
             UpdateBgmDucking();
         }
@@ -677,12 +1031,15 @@ namespace XFiles.Controls
             sb.Begin();
         }
 
+        private int _fsOsdGen;
+
         private void ShowFsOsd(string text, string iconSource = null, double hideDelayMs = 1500)
         {
+            _fsOsdGen++;
             FsOsdText.Text = text;
             if (iconSource != null)
             {
-                FsOsdIcon.Source = new Windows.UI.Xaml.Media.Imaging.BitmapImage(new Uri(iconSource));
+                FsOsdIcon.Source = GetCachedOsdIcon(iconSource);
                 FsOsdIcon.Visibility = Visibility.Visible;
             }
             else
@@ -706,13 +1063,14 @@ namespace XFiles.Controls
 
         private void HideFsOsd()
         {
+            int gen = _fsOsdGen;
             var fadeOut = new Storyboard();
             var dur = new Duration(TimeSpan.FromMilliseconds(300));
             var anim = new DoubleAnimation { To = 0.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
             Storyboard.SetTarget(anim, FsOsdBorder);
             Storyboard.SetTargetProperty(anim, "Opacity");
             fadeOut.Children.Add(anim);
-            fadeOut.Completed += (s, e) => FsOsdBorder.Visibility = Visibility.Collapsed;
+            fadeOut.Completed += (s, e) => { if (_fsOsdGen == gen) FsOsdBorder.Visibility = Visibility.Collapsed; };
             fadeOut.Begin();
         }
 
@@ -729,7 +1087,7 @@ namespace XFiles.Controls
             FsAudioOsdText.Text = text;
             if (iconSource != null)
             {
-                FsAudioOsdIcon.Source = new Windows.UI.Xaml.Media.Imaging.BitmapImage(new Uri(iconSource));
+                FsAudioOsdIcon.Source = GetCachedOsdIcon(iconSource);
                 FsAudioOsdIcon.Visibility = Visibility.Visible;
             }
             else
@@ -817,6 +1175,72 @@ namespace XFiles.Controls
             HideTrackInfoOsd();
         }
 
+        private static readonly string[] _fsPickerCategories = new[]
+        {
+            "All",
+            "Scenes",
+            "Spectrum",
+            "Retro & VU",
+            "3D & Terrain",
+            "Particles"
+        };
+
+        private static readonly (AudioFullscreenMode Mode, string Label, string Category, string Subtitle)[] _fsModeCatalog = new[]
+        {
+            (AudioFullscreenMode.Default, "Default (Album Art)", "Retro & VU", "Album cover, track metadata and VU meter"),
+
+            // Scenes (wallpaper-inspired worlds & atmospheric views)
+            (AudioFullscreenMode.NeonHarbor, "Neon Harbor", "Scenes", "Cyberpunk harbor parallax with building-light VU bars"),
+            (AudioFullscreenMode.NightCity, "Night City", "Scenes", "Starry skyline silhouette, moon and river reflections"),
+            (AudioFullscreenMode.CrystalCave, "Crystal Cave", "Scenes", "HD color-cycling crystal grotto and mirrored lake"),
+            (AudioFullscreenMode.BokehDusk, "Bokeh Dusk", "Scenes", "Twilight hills and layered optical bokeh discs"),
+            (AudioFullscreenMode.FireflyBokeh, "Firefly Bokeh", "Scenes", "Dusk meadow, aurora curtain and glowing firefly trails"),
+            (AudioFullscreenMode.LightTrails, "Light Trails", "Scenes", "Twisting 3D silk light ribbons with long-exposure trails"),
+
+            // Spectrum & Waveforms
+            (AudioFullscreenMode.RadialSpectrum, "Radial Spectrum", "Spectrum", "26 radial frequency bars with peak hold and glow"),
+            (AudioFullscreenMode.CircularRadialSpectrum, "Circular Radial Spectrum", "Spectrum", "Closed ring spectrum pulsing outward to the beat"),
+            (AudioFullscreenMode.SpiralSpectrum, "Spiral Spectrum", "Spectrum", "Rotating logarithmic spiral driven by FFT magnitudes"),
+            (AudioFullscreenMode.IsometricEqualizer, "Isometric Equalizer", "Spectrum", "3D isometric bar grid reacting across frequencies"),
+            (AudioFullscreenMode.InvertedBars, "Inverted Bars", "Spectrum", "Mirrored vertical spectrum bars anchored from center"),
+            (AudioFullscreenMode.NeonGlare, "Neon Glare", "Spectrum", "High-contrast neon equalizer bars with bloom"),
+            (AudioFullscreenMode.Waveform, "Waveform", "Spectrum", "Mirrored PCM waveform line with subtle ghost trails"),
+
+            // Retro & VU Meters
+            (AudioFullscreenMode.ClassicVUMeter, "Classic VU Meter", "Retro & VU", "Green/yellow/red LED stereo meter with peak bars"),
+            (AudioFullscreenMode.AnalogVUMeter, "Analog VU Meter", "Retro & VU", "Warm backlit vintage analog needle VU gauges"),
+            (AudioFullscreenMode.SynthwaveVuMeter, "Synthwave VU Meter", "Retro & VU", "Outrun sunset sun and neon grid VU spectrum"),
+            (AudioFullscreenMode.RetroOscilloscope, "Retro Oscilloscope", "Retro & VU", "CRT green phosphor trace with grid and glow"),
+            (AudioFullscreenMode.Xbox360Boot, "Xbox 360 Boot", "Retro & VU", "Morphing green kinetic ribbon inspired by 360 boot"),
+            (AudioFullscreenMode.ThreeDO, "3DO Interactive Music Player", "Retro & VU", "Classic 3DO geometric wireframe bars and planes"),
+            (AudioFullscreenMode.ThreeDOClassic, "3DO Classic Runway", "Retro & VU", "1993 3DO waving carpet of purple/yellow/red 3D logo shapes"),
+
+            // 3D & Terrain
+            (AudioFullscreenMode.VoxelCanyon, "Voxel Canyon", "3D & Terrain", "Raycasted terraced canyon flyover with glowing strata & horizon VU"),
+            (AudioFullscreenMode.VoxelArchipelago, "Voxel Archipelago", "3D & Terrain", "Orbiting 3D floating voxel island diorama & crystal citadel VU"),
+            (AudioFullscreenMode.LowPolyPeaks, "Low-Poly Peaks", "3D & Terrain", "Faceted flat-shaded 3D mountain range with twilight aurora VU"),
+            (AudioFullscreenMode.ComancheTerrain, "Comanche Terrain", "3D & Terrain", "Voxel-space flyover across sunset mountain ridges"),
+            (AudioFullscreenMode.TerrainGenerator, "Terrain Generator", "3D & Terrain", "Demoscene heightfield sculpted by FFT magnitudes"),
+            (AudioFullscreenMode.ThreeDWave, "3D Wave", "3D & Terrain", "Perspective 3D audio height-field wave mesh"),
+            (AudioFullscreenMode.VoxelMatrix, "Voxel Matrix", "3D & Terrain", "Depth-sorted 3D voxel cube field pulsing to bass"),
+            (AudioFullscreenMode.MirrorTunnel, "Mirror Tunnel", "3D & Terrain", "Infinite 4-way mirrored audio-reactive tunnel"),
+            (AudioFullscreenMode.RealTunnel, "RealPlayer Tunnel", "3D & Terrain", "Classic 90s curving cylindrical wormhole tunnel with travelling beat rings"),
+
+            // Particles & Abstract Glow
+            (AudioFullscreenMode.Starfield, "Starfield", "Particles", "Warp-speed starfield pulsing and surging on beats"),
+            (AudioFullscreenMode.Plasma, "Plasma", "Particles", "Interfering HSL plasma waves shifting with energy"),
+            (AudioFullscreenMode.FireParticles, "Fire Particles", "Particles", "2D heatmap ember physics with beat explosions"),
+            (AudioFullscreenMode.InfernoCore, "Inferno Core", "Particles", "Blazing beat-driven solar core and plasma flares"),
+            (AudioFullscreenMode.ParticleBurst, "Particle Burst", "Particles", "Explosive radial particle bursts triggered on beats"),
+            (AudioFullscreenMode.RipplePulse, "Ripple Pulse", "Particles", "Concentric harmonic ripples radiating from center"),
+            (AudioFullscreenMode.FeedbackTrail, "Feedback Trail", "Particles", "Heavy optical feedback light-painting trails"),
+            (AudioFullscreenMode.GeissFluid, "Geiss Fluid", "Particles", "Classic Geiss-style swirling liquid feedback"),
+            (AudioFullscreenMode.Kaleidoscope, "Kaleidoscope", "Particles", "Symmetrical mirrored geometric light patterns"),
+            (AudioFullscreenMode.Lissajous, "Lissajous", "Particles", "Harmonic Lissajous curves driven by frequency bands"),
+            (AudioFullscreenMode.OrbitingCircles, "Orbiting Circles", "Particles", "Layered orbital rings scaled by band energy"),
+            (AudioFullscreenMode.WaveformTunnel, "Waveform Tunnel", "Particles", "Audio waveform projected down an infinite tunnel")
+        };
+
         private static readonly (AudioFullscreenMode Mode, string Label)[] _fsModeOrder = new[]
         {
             (AudioFullscreenMode.Default, "Default"),
@@ -850,7 +1274,17 @@ namespace XFiles.Controls
             (AudioFullscreenMode.ComancheTerrain, "Comanche Terrain"),
             (AudioFullscreenMode.SynthwaveVuMeter, "Synthwave VU Meter"),
             (AudioFullscreenMode.ClassicVUMeter, "Classic VU Meter"),
-            (AudioFullscreenMode.NightCity, "Night City")
+            (AudioFullscreenMode.NightCity, "Night City"),
+            (AudioFullscreenMode.NeonHarbor, "Neon Harbor"),
+            (AudioFullscreenMode.BokehDusk, "Bokeh Dusk"),
+            (AudioFullscreenMode.FireflyBokeh, "Firefly Bokeh"),
+            (AudioFullscreenMode.LightTrails, "Light Trails"),
+            (AudioFullscreenMode.CrystalCave, "Crystal Cave"),
+            (AudioFullscreenMode.VoxelCanyon, "Voxel Canyon"),
+            (AudioFullscreenMode.VoxelArchipelago, "Voxel Archipelago"),
+            (AudioFullscreenMode.LowPolyPeaks, "Low-Poly Peaks"),
+            (AudioFullscreenMode.ThreeDOClassic, "3DO Classic Runway"),
+            (AudioFullscreenMode.RealTunnel, "RealPlayer Tunnel")
         };
 
         private DispatcherTimer _fsModeOsdTimer;
@@ -866,6 +1300,7 @@ namespace XFiles.Controls
                 if (candidate == AudioFullscreenMode.Default || VisualizerRegistry.Resolve(candidate) != null)
                 {
                     _fsVisualizerMode = candidate;
+                    _ = Settings.XFilesSettings.SetLastVisualizerAsync(_fsVisualizerMode.ToString());
                     ApplyAudioVisualizerMode();
                     var modeEntry = _fsModeOrder.FirstOrDefault(m => m.Mode == candidate);
                     ShowModeOsd(modeEntry.Label ?? candidate.ToString());
@@ -884,8 +1319,8 @@ namespace XFiles.Controls
             FsDefaultArtPanel.Visibility = showDefault && !_fsHasAlbumArt
                 ? Visibility.Visible : Visibility.Collapsed;
             FsTitleText.Visibility = showDefault ? Visibility.Visible : Visibility.Collapsed;
-            FsArtistText.Visibility = showDefault ? Visibility.Visible : Visibility.Collapsed;
-            FsAlbumText.Visibility = showDefault ? Visibility.Visible : Visibility.Collapsed;
+            FsArtistText.Visibility = showDefault && !string.IsNullOrEmpty(FsArtistText.Text) ? Visibility.Visible : Visibility.Collapsed;
+            FsAlbumText.Visibility = showDefault && !string.IsNullOrEmpty(FsAlbumText.Text) ? Visibility.Visible : Visibility.Collapsed;
             FsVuMeter.Visibility = showDefault ? Visibility.Visible : Visibility.Collapsed;
 
             if (showDefault)
@@ -918,26 +1353,73 @@ namespace XFiles.Controls
                 Log.Dbg("OnSelectVisualizerMenu: ignoring — picker only available in audio fullscreen");
                 return;
             }
-            Log.Info("OnSelectVisualizerMenu: opening picker");
+            Log.Info("OnSelectVisualizerMenu: opening categorized picker");
             _ = Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
-                _fsPickerItems = new List<VisualizerPickerItem>(_fsModeOrder.Length - 1);
-                for (int i = 1; i < _fsModeOrder.Length; i++)
+                if (_fsPickerVisible)
                 {
-                    _fsPickerItems.Add(new VisualizerPickerItem(
-                        _fsModeOrder[i].Mode, _fsModeOrder[i].Label,
-                        _fsModeOrder[i].Mode == _fsVisualizerMode));
+                    CloseFsPicker();
+                    return;
                 }
-                FsVisualizerList.ItemsSource = _fsPickerItems;
-                int currentIdx = _fsPickerItems.FindIndex(e => e.Mode == _fsVisualizerMode);
-                FsVisualizerList.SelectedIndex = currentIdx >= 0 ? currentIdx : 0;
-                var currentModeEntry = _fsModeOrder.FirstOrDefault(m => m.Mode == _fsVisualizerMode);
-                FsPickerCurrentLabel.Text = "Current: " + (currentModeEntry.Label ?? _fsVisualizerMode.ToString());
+
+                // Default to the category containing the currently active visualizer (or All)
+                var currentEntry = _fsModeCatalog.FirstOrDefault(m => m.Mode == _fsVisualizerMode);
+                int catIdx = 0;
+                if (_fsVisualizerMode != AudioFullscreenMode.Default && !string.IsNullOrEmpty(currentEntry.Category))
+                {
+                    int found = Array.IndexOf(_fsPickerCategories, currentEntry.Category);
+                    if (found >= 0) catIdx = found;
+                }
+
+                _fsPickerCategoryIndex = catIdx;
+                FsPickerCurrentLabel.Text = "Current: " + (currentEntry.Label ?? _fsVisualizerMode.ToString());
                 FsPickerCurrentLabel.Visibility = Visibility.Visible;
-                FsVisualizerList.ScrollIntoView(FsVisualizerList.SelectedItem);
+                PopulateFsPickerCategory();
                 FsVisualizerPicker.Visibility = Visibility.Visible;
                 _fsPickerVisible = true;
             });
+        }
+
+        private void SwitchFsPickerCategory(int delta)
+        {
+            if (!_fsPickerVisible) return;
+            int n = _fsPickerCategories.Length;
+            _fsPickerCategoryIndex = (_fsPickerCategoryIndex + delta + n) % n;
+            Log.Dbg("SwitchFsPickerCategory: category={Cat}", _fsPickerCategories[_fsPickerCategoryIndex]);
+            PopulateFsPickerCategory();
+        }
+
+        private void PopulateFsPickerCategory()
+        {
+            string activeCat = _fsPickerCategories[_fsPickerCategoryIndex];
+            bool isAll = _fsPickerCategoryIndex == 0;
+
+            var tabs = new List<VisualizerCategoryTab>(_fsPickerCategories.Length);
+            for (int i = 0; i < _fsPickerCategories.Length; i++)
+            {
+                string cat = _fsPickerCategories[i];
+                int count = i == 0
+                    ? _fsModeCatalog.Length
+                    : _fsModeCatalog.Count(m => m.Category == cat);
+                tabs.Add(new VisualizerCategoryTab(cat, count, i == _fsPickerCategoryIndex));
+            }
+            FsPickerCategoryTabs.ItemsSource = tabs;
+
+            _fsPickerItems = new List<VisualizerPickerItem>();
+            for (int i = 0; i < _fsModeCatalog.Length; i++)
+            {
+                var entry = _fsModeCatalog[i];
+                if (!isAll && entry.Category != activeCat) continue;
+                _fsPickerItems.Add(new VisualizerPickerItem(
+                    entry.Mode, entry.Label, entry.Category, entry.Subtitle,
+                    entry.Mode == _fsVisualizerMode, showCategoryTag: isAll));
+            }
+
+            FsVisualizerList.ItemsSource = _fsPickerItems;
+            int currentIdx = _fsPickerItems.FindIndex(e => e.Mode == _fsVisualizerMode);
+            FsVisualizerList.SelectedIndex = currentIdx >= 0 ? currentIdx : (_fsPickerItems.Count > 0 ? 0 : -1);
+            if (FsVisualizerList.SelectedItem != null)
+                FsVisualizerList.ScrollIntoView(FsVisualizerList.SelectedItem);
         }
 
         private void CloseFsPicker()
@@ -945,6 +1427,7 @@ namespace XFiles.Controls
             Log.Info("CloseFsPicker");
             FsVisualizerPicker.Visibility = Visibility.Collapsed;
             FsVisualizerList.ItemsSource = null;
+            FsPickerCategoryTabs.ItemsSource = null;
             FsPickerCurrentLabel.Visibility = Visibility.Collapsed;
             FsPickerCurrentLabel.Text = "";
             _fsPickerItems = null;
@@ -958,6 +1441,7 @@ namespace XFiles.Controls
             Log.Info("ApplyFsPickerSelection: mode={Mode} label={Label}", selected.Mode, selected.Label);
             CloseFsPicker();
             _fsVisualizerMode = selected.Mode;
+            _ = Settings.XFilesSettings.SetLastVisualizerAsync(_fsVisualizerMode.ToString());
             ApplyAudioVisualizerMode();
             ShowModeOsd(selected.Label);
         }
@@ -1071,7 +1555,7 @@ namespace XFiles.Controls
         private double _rtHoldMs;
 
         /// <summary>
-        /// Load persisted media volume into _fsVolume/_audioVolume.
+        /// Load persisted media volume and last selected visualizer.
         /// Called from OnLoaded (fire-and-forget).
         /// </summary>
         internal async Task LoadMediaVolumeAsync()
@@ -1081,8 +1565,21 @@ namespace XFiles.Controls
                 int vol = await Settings.XFilesSettings.GetMediaVolumeAsync();
                 _fsVolume = vol / 100.0;
                 _audioVolume = vol / 100.0;
+                MediaPreview.SyncVolume(_fsVolume);
+
+                string savedViz = await Settings.XFilesSettings.GetLastVisualizerAsync();
+                if (!string.IsNullOrEmpty(savedViz)
+                    && Enum.TryParse(savedViz, out AudioFullscreenMode mode)
+                    && (mode == AudioFullscreenMode.Default || VisualizerRegistry.Resolve(mode) != null))
+                {
+                    _fsVisualizerMode = mode;
+                    Log.Info("LoadMediaVolumeAsync: restored last visualizer {Mode}", _fsVisualizerMode);
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Log.Warn("LoadMediaVolumeAsync: failed", ex);
+            }
         }
         private bool _ltWasDown;
         private bool _rtWasDown;
@@ -1158,7 +1655,9 @@ namespace XFiles.Controls
         private int _fsGeneration;
         private int _prefetchGeneration;
         private bool _fsPickerVisible;
+        private int _fsPickerCategoryIndex;
         private List<VisualizerPickerItem> _fsPickerItems;
+        private IDisposable _fsOwnedRemoteStream;
 
         // Chiptune subsong state for the fullscreen audio player. Track navigation
         // advances subsongs within the same source when _fsChiptuneTrackCount > 1,
@@ -1168,10 +1667,83 @@ namespace XFiles.Controls
         private int _fsChiptuneTrackCount = 1;
 
         // MediaPlayer/Session helpers for fullscreen video + audio (migrated from MediaElement)
-        private Windows.Media.Playback.MediaPlayer FsVideoPlayer => VideoFullScreenPlayer.MediaPlayer;
-        private Windows.Media.Playback.MediaPlaybackSession FsVideoSession => FsVideoPlayer.PlaybackSession;
+        private Windows.Media.Playback.MediaPlayer FsVideoPlayer => _activeFsVideoPlayer ?? VideoFullScreenPlayer.MediaPlayer;
+        private Windows.Media.Playback.MediaPlaybackSession FsVideoSession => FsVideoPlayer?.PlaybackSession;
         private Windows.Media.Playback.MediaPlayer FsAudioPlayer2 => FsAudioPlayer.MediaPlayer;
         private Windows.Media.Playback.MediaPlaybackSession FsAudioSession => FsAudioPlayer2.PlaybackSession;
+
+        private void ShowAudioFullscreenPanelSmoothly(bool wasAlreadyFullscreen)
+        {
+            AudioFullScreenPanel.Visibility = Visibility.Visible;
+            if (wasAlreadyFullscreen)
+            {
+                AudioFullScreenPanel.Opacity = 1.0;
+                return;
+            }
+            AudioFullScreenPanel.Opacity = 0.0;
+            var sb = new Storyboard();
+            var anim = new DoubleAnimation
+            {
+                From = 0.0,
+                To = 1.0,
+                Duration = new Duration(TimeSpan.FromMilliseconds(160)),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            Storyboard.SetTarget(anim, AudioFullScreenPanel);
+            Storyboard.SetTargetProperty(anim, "Opacity");
+            sb.Children.Add(anim);
+            sb.Begin();
+        }
+
+        private void SyncFsProgressFromAudioService()
+        {
+            var dur = AudioLevelService.Instance.Duration;
+            var pos = AudioLevelService.Instance.Position;
+            if (dur > TimeSpan.Zero)
+            {
+                FsAudioProgress.Maximum = dur.TotalSeconds;
+                FsAudioProgress.Value = Math.Min(dur.TotalSeconds, Math.Max(0, pos.TotalSeconds));
+                FsCurrentTimeText.Text = $"{(int)pos.TotalMinutes}:{pos.Seconds:D2}";
+                FsTotalTimeText.Text = $"{(int)dur.TotalMinutes}:{dur.Seconds:D2}";
+            }
+            else
+            {
+                FsAudioProgress.Value = 0;
+                FsCurrentTimeText.Text = "0:00";
+                FsTotalTimeText.Text = "0:00";
+            }
+        }
+
+        private void ApplyHandoffMetadataToFs(MediaPreviewControl.AudioHandoffState handoff, string fallbackTitle)
+        {
+            FsTitleText.Text = !string.IsNullOrEmpty(handoff.Title) ? handoff.Title : fallbackTitle;
+            FsArtistText.Text = handoff.Artist ?? "";
+            FsArtistText.Visibility = string.IsNullOrEmpty(handoff.Artist) ? Visibility.Collapsed : Visibility.Visible;
+            FsAlbumText.Text = handoff.Album ?? "";
+            FsAlbumText.Visibility = string.IsNullOrEmpty(handoff.Album) ? Visibility.Collapsed : Visibility.Visible;
+
+            _fsHasAlbumArt = handoff.HasAlbumArt;
+            if (handoff.HasAlbumArt && handoff.AlbumArt != null)
+            {
+                FsAlbumArtImage.Source = handoff.AlbumArt;
+                FsAlbumArtBorder.Visibility = Visibility.Visible;
+                FsDefaultArtPanel.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                FsAlbumArtBorder.Visibility = Visibility.Collapsed;
+                FsDefaultArtPanel.Visibility = Visibility.Visible;
+            }
+        }
+
+        private void DisposeFsOwnedRemoteStream()
+        {
+            if (_fsOwnedRemoteStream != null)
+            {
+                try { _fsOwnedRemoteStream.Dispose(); } catch { }
+                _fsOwnedRemoteStream = null;
+            }
+        }
 
         public async void OpenAudioFullscreen(string filePath, TimeSpan position, int chiptuneTrack = -1)
         {
@@ -1184,14 +1756,62 @@ namespace XFiles.Controls
             _isAudioFullscreen = true;
             _fsAudioEnded = false;
 
+            // Fast seamless handoff: if the inline preview is ALREADY playing this exact
+            // track on AudioLevelService.Instance, transfer ownership without stopping or
+            // tearing down the AudioGraph (zero audio gap, zero seek stutter, instant cover art).
+            if (!wasAlreadyFullscreen && MediaPreview.CanHandoffLocalAudio(filePath, chiptuneTrack))
+            {
+                var handoff = MediaPreview.DetachForFullscreenHandoff();
+                DisposeFsOwnedRemoteStream();
+                _fsOwnedRemoteStream = handoff.RemoteStreamOwnership;
+
+                AudioLevelService.Instance.MediaOpened -= OnFsAudioOpened;
+                AudioLevelService.Instance.MediaEnded -= OnFsAudioEnded;
+                AudioLevelService.Instance.MediaFailed -= OnFsAudioFailed;
+                AudioLevelService.Instance.MediaOpened += OnFsAudioOpened;
+                AudioLevelService.Instance.MediaEnded += OnFsAudioEnded;
+                AudioLevelService.Instance.MediaFailed += OnFsAudioFailed;
+
+                _fsChiptuneSource = handoff.ChiptuneSource;
+                _fsChiptuneTrack = handoff.ChiptuneTrack;
+                _fsChiptuneTrackCount = handoff.ChiptuneTrackCount;
+
+                ApplyHandoffMetadataToFs(handoff, System.IO.Path.GetFileNameWithoutExtension(filePath));
+                ShowAudioFullscreenPanelSmoothly(wasAlreadyFullscreen: false);
+                SetFsLoading(false);
+                _fsHideTimer.Stop();
+                SyncFsProgressFromAudioService();
+#if AUDIO_ANALYSIS
+                FsVuMeter.AttachService(AudioLevelService.Instance);
+#endif
+                FsVuMeter.EnsureInitialized();
+                ApplyAudioVisualizerMode();
+                UpdateMediaPlayerFocusUI();
+                UpdateDisplayRequest();
+                UpdateBgmDucking();
+
+                if (!handoff.WasPlaying)
+                    AudioLevelService.Instance.TogglePlayPause();
+
+                FsPlayPauseIcon.Glyph = AudioLevelService.Instance.IsPlaying ? "\uE769" : "\uE768";
+                FsVolumeText.Text = $"Vol {(int)(_audioVolume * 100)}%";
+                if (!_fullscreenProgressTimer.IsEnabled)
+                    _fullscreenProgressTimer.Start();
+
+                if (!handoff.HasAlbumArt)
+                    _ = LoadAudioFullscreenMetadataAsync(filePath);
+
+                PrefetchNextChiptuneTrack();
+                Log.Info("OpenAudioFullscreen: seamless live audio handoff complete");
+                return;
+            }
+
             MediaPreview.Stop();
 
             bool fsChiptune = false;
             string fsDisplayPath = filePath;
 
             StopFsAudioAnalysis();
-            if (!wasAlreadyFullscreen)
-                _fsVisualizerMode = AudioFullscreenMode.Default;
             AudioLevelService.Instance.MediaOpened += OnFsAudioOpened;
             AudioLevelService.Instance.MediaEnded += OnFsAudioEnded;
             AudioLevelService.Instance.MediaFailed += OnFsAudioFailed;
@@ -1206,7 +1826,7 @@ namespace XFiles.Controls
             FsAlbumArtBorder.Visibility = Visibility.Collapsed;
             FsDefaultArtPanel.Visibility = Visibility.Visible;
             _fsHasAlbumArt = false;
-            AudioFullScreenPanel.Visibility = Visibility.Visible;
+            ShowAudioFullscreenPanelSmoothly(wasAlreadyFullscreen);
             SetFsLoading(true);
             _fsHideTimer.Stop();
             FsAudioProgress.Value = 0;
@@ -1216,6 +1836,7 @@ namespace XFiles.Controls
             FsVuMeter.AttachService(AudioLevelService.Instance);
 #endif
             FsVuMeter.EnsureInitialized();
+            ApplyAudioVisualizerMode();
             UpdateMediaPlayerFocusUI();
             UpdateDisplayRequest();
             UpdateBgmDucking();
@@ -1283,6 +1904,69 @@ namespace XFiles.Controls
         /// as the first bytes arrive — no full download, no growing-file cache.
         /// Metadata/album-art enrichment is skipped (no local path for the guesser).
         /// </summary>
+        /// <summary>
+        /// Zero-gap handoff from inline remote network audio to fullscreen audio.
+        /// Reuses the live AudioGraph &amp; remote stream without re-opening the network socket.
+        /// </summary>
+        public void OpenRemoteAudioFullscreenHandoff(
+            string title, long locationId, string share, string path)
+        {
+            Log.Info("OpenRemoteAudioFullscreenHandoff: '{Title}' ({Share}{Path})", title, share, path);
+            int gen = ++_fsGeneration;
+            _audioFullscreenPath = "(network stream)";
+            _fsIsNetwork = path != null;
+            _fsNetworkLocationId = locationId;
+            _fsNetworkShare = share;
+            _fsNetworkPath = path;
+            _isAudioFullscreen = true;
+            _fsAudioEnded = false;
+
+            var handoff = MediaPreview.DetachForFullscreenHandoff();
+            DisposeFsOwnedRemoteStream();
+            _fsOwnedRemoteStream = handoff.RemoteStreamOwnership;
+
+            AudioLevelService.Instance.MediaOpened -= OnFsAudioOpened;
+            AudioLevelService.Instance.MediaEnded -= OnFsAudioEnded;
+            AudioLevelService.Instance.MediaFailed -= OnFsAudioFailed;
+            AudioLevelService.Instance.MediaOpened += OnFsAudioOpened;
+            AudioLevelService.Instance.MediaEnded += OnFsAudioEnded;
+            AudioLevelService.Instance.MediaFailed += OnFsAudioFailed;
+
+            _fsChiptuneSource = null;
+            _fsChiptuneTrack = 0;
+            _fsChiptuneTrackCount = 1;
+
+            ApplyHandoffMetadataToFs(handoff, title);
+            ShowAudioFullscreenPanelSmoothly(wasAlreadyFullscreen: false);
+            SetFsLoading(false);
+            _fsHideTimer.Stop();
+            SyncFsProgressFromAudioService();
+#if AUDIO_ANALYSIS
+            FsVuMeter.AttachService(AudioLevelService.Instance);
+#endif
+            FsVuMeter.EnsureInitialized();
+            ApplyAudioVisualizerMode();
+            UpdateMediaPlayerFocusUI();
+            UpdateDisplayRequest();
+            UpdateBgmDucking();
+
+            if (!handoff.WasPlaying)
+                AudioLevelService.Instance.TogglePlayPause();
+
+            FsPlayPauseIcon.Glyph = AudioLevelService.Instance.IsPlaying ? "\uE769" : "\uE768";
+            FsVolumeText.Text = $"Vol {(int)(_audioVolume * 100)}%";
+            if (!_fullscreenProgressTimer.IsEnabled)
+                _fullscreenProgressTimer.Start();
+
+            if (!handoff.HasAlbumArt && !string.IsNullOrEmpty(path) && gen == _fsGeneration)
+            {
+                Func<System.IO.Stream> reopenMeta = () =>
+                    Task.Run(() => _navigator.OpenNetworkStreamAsync(locationId, share, path))
+                        .GetAwaiter().GetResult();
+                _ = LoadAudioFullscreenMetadataAsync(path, reopenMeta, path);
+            }
+        }
+
         public async Task OpenRemoteAudioFullscreenAsync(
             string title, Windows.Storage.Streams.IRandomAccessStream stream, string mimeType,
             long locationId = 0, string share = null, string path = null,
@@ -1302,8 +1986,6 @@ namespace XFiles.Controls
             MediaPreview.Stop();
 
             StopFsAudioAnalysis();
-            if (!wasAlreadyFullscreen)
-                _fsVisualizerMode = AudioFullscreenMode.Default;
             AudioLevelService.Instance.MediaOpened += OnFsAudioOpened;
             AudioLevelService.Instance.MediaEnded += OnFsAudioEnded;
             AudioLevelService.Instance.MediaFailed += OnFsAudioFailed;
@@ -1319,7 +2001,7 @@ namespace XFiles.Controls
             _fsChiptuneSource = null;
             _fsChiptuneTrack = 0;
             _fsChiptuneTrackCount = 1;
-            AudioFullScreenPanel.Visibility = Visibility.Visible;
+            ShowAudioFullscreenPanelSmoothly(wasAlreadyFullscreen);
             SetFsLoading(true);
             _fsHideTimer.Stop();
             FsAudioProgress.Value = 0;
@@ -1329,6 +2011,7 @@ namespace XFiles.Controls
             FsVuMeter.AttachService(AudioLevelService.Instance);
 #endif
             FsVuMeter.EnsureInitialized();
+            ApplyAudioVisualizerMode();
             UpdateMediaPlayerFocusUI();
             UpdateDisplayRequest();
             UpdateBgmDucking();
@@ -1413,6 +2096,11 @@ namespace XFiles.Controls
                         stream.Seek(0);
                         await bitmap.SetSourceAsync(stream);
                     }
+                    bool staleAfterArt = networkPath != null
+                        ? gen != _fsGeneration || _fsNetworkPath != networkPath
+                        : gen != _fsGeneration || _audioFullscreenPath != filePath;
+                    if (staleAfterArt) return;
+
                     _fsAlbumArtBitmap = bitmap;
                     FsAlbumArtBorder.Visibility = Visibility.Visible;
                     FsDefaultArtPanel.Visibility = Visibility.Collapsed;
@@ -1458,7 +2146,6 @@ namespace XFiles.Controls
             FsVisualizerCanvas.Visibility = Visibility.Collapsed;
             _fsTrackInfoHideTimer.Stop();
             FsTrackInfoBorder.Visibility = Visibility.Collapsed;
-            _fsVisualizerMode = AudioFullscreenMode.Default;
             _isAudioFullscreen = false;
             _audioFullscreenPath = null;
             _fsChiptuneSource = null;
@@ -1469,6 +2156,104 @@ namespace XFiles.Controls
             // Stop shared progress timer only if no video fullscreen is active
             if (VideoFullScreenPanel.Visibility != Visibility.Visible)
                 _fullscreenProgressTimer.Stop();
+            UpdateDisplayRequest();
+            UpdateBgmDucking();
+        }
+
+        /// <summary>
+        /// X button in fullscreen audio: transfers the live AudioLevelService playback
+        /// directly back to the embedded preview WITHOUT stopping the AudioGraph
+        /// (zero audio gap, instant return, and preserves the last selected visualizer).
+        /// </summary>
+        public void ReturnAudioFullscreenToEmbedded()
+        {
+            if (!_isAudioFullscreen) return;
+
+            if (!AudioLevelService.Instance.IsGraphLive || !AudioLevelService.Instance.IsFileLoaded)
+            {
+                Log.Info("ReturnAudioFullscreenToEmbedded: audio graph not live — falling back to close");
+                CloseAudioFullscreen();
+                UpdateMediaPlayerFocusUI();
+                return;
+            }
+
+            Log.Info("ReturnAudioFullscreenToEmbedded: zero-gap live reverse handoff (mode={Mode})", _fsVisualizerMode);
+
+            string filePath = string.Equals(_audioFullscreenPath, "(network stream)", StringComparison.Ordinal)
+                ? null
+                : _audioFullscreenPath;
+            bool isNetwork = _fsIsNetwork;
+            long netLocId = _fsNetworkLocationId;
+            string netShare = _fsNetworkShare;
+            string netPath = _fsNetworkPath;
+
+            var handoff = new MediaPreviewControl.AudioHandoffState
+            {
+                WasPlaying = AudioLevelService.Instance.IsPlaying,
+                Title = FsTitleText?.Text ?? "",
+                Artist = !string.IsNullOrEmpty(FsArtistText?.Text) ? FsArtistText.Text : "",
+                Album = !string.IsNullOrEmpty(FsAlbumText?.Text) ? FsAlbumText.Text : "",
+                AlbumArt = FsAlbumArtImage?.Source,
+                HasAlbumArt = _fsHasAlbumArt && FsAlbumArtImage?.Source != null,
+                ChiptuneSource = _fsChiptuneSource,
+                ChiptuneTrack = _fsChiptuneTrack,
+                ChiptuneTrackCount = Math.Max(1, _fsChiptuneTrackCount),
+                RemoteStreamOwnership = _fsOwnedRemoteStream
+            };
+
+            // Transfer remote stream ownership so fullscreen teardown does not dispose it.
+            _fsOwnedRemoteStream = null;
+            ++_fsGeneration;
+            ++_prefetchGeneration;
+
+            AudioLevelService.Instance.MediaOpened -= OnFsAudioOpened;
+            AudioLevelService.Instance.MediaEnded -= OnFsAudioEnded;
+            AudioLevelService.Instance.MediaFailed -= OnFsAudioFailed;
+#if AUDIO_ANALYSIS
+            FsVuMeter.DetachService();
+#endif
+            FsVisualizerCanvas.Deactivate();
+            FsVisualizerCanvas.DetachService();
+            FsVisualizerCanvas.Visibility = Visibility.Collapsed;
+            _fsTrackInfoHideTimer.Stop();
+            FsTrackInfoBorder.Visibility = Visibility.Collapsed;
+            _isAudioFullscreen = false;
+            _audioFullscreenPath = null;
+            _fsIsNetwork = false;
+            _fsNetworkPath = null;
+            _fsChiptuneSource = null;
+            _fsChiptuneTrack = 0;
+            _fsChiptuneTrackCount = 1;
+            AudioFullScreenPanel.Visibility = Visibility.Collapsed;
+            SetFsLoading(false);
+            if (VideoFullScreenPanel.Visibility != Visibility.Visible)
+                _fullscreenProgressTimer.Stop();
+
+            if (isNetwork && !string.IsNullOrEmpty(netPath))
+            {
+                _previewNetworkLocationId = netLocId;
+                _previewNetworkShare = netShare;
+                _previewNetworkPath = netPath;
+            }
+            else
+            {
+                _previewNetworkLocationId = 0;
+                _previewNetworkShare = null;
+                _previewNetworkPath = null;
+            }
+
+            string headerName = (CurrentList.SelectedItem as EntryViewModel)?.Name
+                ?? (!string.IsNullOrEmpty(filePath) ? System.IO.Path.GetFileName(filePath) : handoff.Title);
+            ShowPreviewMediaPanelForHandoff(headerName);
+
+            MediaPreview.AttachFromFullscreenHandoff(
+                filePath,
+                isNetwork ? netShare : null,
+                isNetwork ? netPath : null,
+                handoff);
+
+            _isMediaPlayerActive = MediaPreview.IsPlayerActive;
+            UpdateMediaPlayerFocusUI();
             UpdateDisplayRequest();
             UpdateBgmDucking();
         }
@@ -2341,6 +3126,7 @@ namespace XFiles.Controls
             AudioLevelService.Instance.MediaEnded -= OnFsAudioEnded;
             AudioLevelService.Instance.MediaFailed -= OnFsAudioFailed;
             AudioLevelService.Instance.Stop();
+            DisposeFsOwnedRemoteStream();
         }
 
         private void SetFsLoading(bool value)
@@ -2396,17 +3182,59 @@ namespace XFiles.Controls
         }
     }
 
+    public sealed class VisualizerCategoryTab
+    {
+        private static SolidColorBrush _activeBg;
+        private static SolidColorBrush _inactiveBg;
+        private static SolidColorBrush _activeBorder;
+        private static SolidColorBrush _inactiveBorder;
+        private static SolidColorBrush _activeText;
+        private static SolidColorBrush _inactiveText;
+
+        private static void EnsureBrushes()
+        {
+            if (_activeBg != null) return;
+            _activeBg = new SolidColorBrush(Windows.UI.Color.FromArgb(0x38, 0x93, 0xC4, 0x3C));
+            _inactiveBg = new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x20, 0x24, 0x2C));
+            _activeBorder = new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x93, 0xC4, 0x3C));
+            _inactiveBorder = new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x2C, 0x31, 0x3C));
+            _activeText = new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0xD8, 0xFF, 0x8A));
+            _inactiveText = new SolidColorBrush(Windows.UI.Color.FromArgb(0xAA, 0xFF, 0xFF, 0xFF));
+        }
+
+        public string Name { get; }
+        public string DisplayText { get; }
+        public bool IsActive { get; }
+        public SolidColorBrush PillBackground => IsActive ? _activeBg : _inactiveBg;
+        public SolidColorBrush PillBorder => IsActive ? _activeBorder : _inactiveBorder;
+        public SolidColorBrush TextBrush => IsActive ? _activeText : _inactiveText;
+
+        public VisualizerCategoryTab(string name, int count, bool isActive)
+        {
+            EnsureBrushes();
+            Name = name;
+            DisplayText = $"{name.ToUpperInvariant()} ({count})";
+            IsActive = isActive;
+        }
+    }
+
     public sealed class VisualizerPickerItem
     {
         public AudioFullscreenMode Mode { get; }
         public string Label { get; }
+        public string Category { get; }
+        public string Subtitle { get; }
         public bool IsCurrent { get; }
+        public bool ShowCategoryTag { get; }
 
-        public VisualizerPickerItem(AudioFullscreenMode mode, string label, bool isCurrent)
+        public VisualizerPickerItem(AudioFullscreenMode mode, string label, string category, string subtitle, bool isCurrent, bool showCategoryTag)
         {
             Mode = mode;
             Label = label;
+            Category = category;
+            Subtitle = subtitle;
             IsCurrent = isCurrent;
+            ShowCategoryTag = showCategoryTag;
         }
     }
 }
