@@ -177,11 +177,25 @@ namespace XFiles.Controls
 
             _router.Add(new OverlayHandler(62,
                 () => AboutOverlay.Visibility == Visibility.Visible,
-                (k, r) => true,
+                (k, r) =>
+                {
+                    if (k == VirtualKey.GamepadDPadUp || k == VirtualKey.Up)
+                        AboutScroll.ChangeView(null, Math.Max(0, AboutScroll.VerticalOffset - 48), null);
+                    else if (k == VirtualKey.GamepadDPadDown || k == VirtualKey.Down)
+                        AboutScroll.ChangeView(null, Math.Min(AboutScroll.ScrollableHeight, AboutScroll.VerticalOffset + 48), null);
+                    else if (k == VirtualKey.GamepadDPadLeft || k == VirtualKey.Left)
+                        AboutGithubLink.Focus(FocusState.Programmatic);
+                    else if (k == VirtualKey.GamepadDPadRight || k == VirtualKey.Right)
+                        AboutYaziLink.Focus(FocusState.Programmatic);
+                    return true;
+                },
                 (k) =>
                 {
                     if (k == VirtualKey.GamepadB) HideAbout();
                     else if (k == VirtualKey.GamepadY) ReRunPortalProbe();
+                    else if (k == VirtualKey.GamepadA && FocusManager.GetFocusedElement() is HyperlinkButton link &&
+                             (link == AboutGithubLink || link == AboutYaziLink))
+                        OpenAboutLink(link.NavigateUri);
                     return true;
                 }));
 
@@ -1437,8 +1451,47 @@ namespace XFiles.Controls
         {
             Log.Dbg("Showing About overlay");
             AboutOverlay.Visibility = Visibility.Visible;
+            AboutScroll.ChangeView(null, 0, null, true);
+            AboutGithubLink.Focus(FocusState.Programmatic);
+            AnimateAboutCard();
             AboutPortalStatusText.Text = DevicePortalService.ProbeStatus;
             DevicePortalService.ProbeAsync();
+        }
+
+        private async void OpenAboutLink(Uri uri)
+        {
+            try
+            {
+                Log.Info("About: opening {Uri}", uri);
+                if (!await Launcher.LaunchUriAsync(uri))
+                    Log.Warn("About: no handler for {Uri}", uri);
+            }
+            catch (Exception ex) { Log.Warn("About: could not open link", ex); }
+        }
+
+        private void AnimateAboutCard()
+        {
+            if (!new Windows.UI.ViewManagement.UISettings().AnimationsEnabled) return;
+
+            UiTransitions.OverlayPopIn(AboutCard, 240);
+            var scan = new Storyboard();
+            var sweep = new DoubleAnimation
+            {
+                From = 0, To = 92, Duration = new Duration(TimeSpan.FromMilliseconds(540)),
+                FillBehavior = FillBehavior.Stop
+            };
+            var glow = new DoubleAnimation
+            {
+                From = 0.6, To = 0, Duration = sweep.Duration,
+                FillBehavior = FillBehavior.Stop
+            };
+            Storyboard.SetTarget(sweep, AboutScanLine.RenderTransform);
+            Storyboard.SetTargetProperty(sweep, "Y");
+            Storyboard.SetTarget(glow, AboutScanLine);
+            Storyboard.SetTargetProperty(glow, "Opacity");
+            scan.Children.Add(sweep);
+            scan.Children.Add(glow);
+            scan.Begin();
         }
 
         private void HideAbout()

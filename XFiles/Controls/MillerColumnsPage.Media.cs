@@ -73,24 +73,10 @@ namespace XFiles.Controls
         private void ShowVideoFullscreenPanelSmoothly(bool wasAlreadyFullscreen)
         {
             VideoFullScreenPanel.Visibility = Visibility.Visible;
+            VideoFullScreenPanel.Opacity = 1.0;
             if (wasAlreadyFullscreen)
-            {
-                VideoFullScreenPanel.Opacity = 1.0;
                 return;
-            }
-            VideoFullScreenPanel.Opacity = 0.0;
-            var sb = new Storyboard();
-            var anim = new DoubleAnimation
-            {
-                From = 0.0,
-                To = 1.0,
-                Duration = new Duration(TimeSpan.FromMilliseconds(140)),
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-            };
-            Storyboard.SetTarget(anim, VideoFullScreenPanel);
-            Storyboard.SetTargetProperty(anim, "Opacity");
-            sb.Children.Add(anim);
-            sb.Begin();
+            UiTransitions.FullscreenEnter(VideoFullScreenPanel, 240);
         }
 
         /// <summary>
@@ -139,6 +125,7 @@ namespace XFiles.Controls
 
             _fullscreenProgressTimer.Start();
             ShowVideoFullscreenPanelSmoothly(wasAlreadyFullscreen: false);
+            _openedFullscreenVideo = handoff.IsOpened ? _fsPlaybackItem : null;
             ShowFsControls();
             UpdateMediaPlayerFocusUI();
             UpdateDisplayRequest();
@@ -187,7 +174,8 @@ namespace XFiles.Controls
             if (vgen != _fsVideoGen) return;
 
             var player = _activeFsVideoPlayer ?? MediaPreview.DetachVideoPlayerForColdFullscreen();
-            DisposeFsOwnedVideoRemoteStream();
+            var oldOwnership = _fsOwnedVideoRemoteStream;
+            _fsOwnedVideoRemoteStream = null;
 
             _activeFsVideoPlayer = player;
             _fsVideoPath = localPath;
@@ -223,6 +211,7 @@ namespace XFiles.Controls
             player.MediaFailed -= OnFsVideoMediaFailed;
             player.Source = _fsPlaybackItem;
             try { oldSource?.Dispose(); } catch { }
+            oldOwnership?.Dispose();
 
             VideoFullScreenPlayer.SetMediaPlayer(player);
             player.MediaOpened += OnFsVideoMediaOpened;
@@ -259,7 +248,7 @@ namespace XFiles.Controls
             ++_fsVideoGen;
 
             var player = _activeFsVideoPlayer ?? MediaPreview.DetachVideoPlayerForColdFullscreen();
-            DisposeFsOwnedVideoRemoteStream();
+            var oldOwnership = _fsOwnedVideoRemoteStream;
 
             _activeFsVideoPlayer = player;
             _fsOwnedVideoRemoteStream = stream as IDisposable;
@@ -284,6 +273,7 @@ namespace XFiles.Controls
             player.MediaFailed -= OnFsVideoMediaFailed;
             player.Source = _fsPlaybackItem;
             try { oldSource?.Dispose(); } catch { }
+            oldOwnership?.Dispose();
 
             VideoFullScreenPlayer.SetMediaPlayer(player);
             player.MediaOpened += OnFsVideoMediaOpened;
@@ -350,8 +340,12 @@ namespace XFiles.Controls
 
         private void OnFsVideoMediaOpened(MediaPlayer sender, object args)
         {
+            var openedItem = sender.Source as MediaPlaybackItem;
             _ = Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
+                if (!ReferenceEquals(sender, _activeFsVideoPlayer) ||
+                    !ReferenceEquals(openedItem, _fsPlaybackItem) ||
+                    VideoFullScreenPanel.Visibility != Visibility.Visible) return;
                 Log.Info("OnFsVideoMediaOpened: duration={Duration} net={IsNet}", FsVideoSession?.NaturalDuration, _fsIsNetwork);
                 if (_fsPendingPosition > TimeSpan.Zero)
                 {
@@ -360,7 +354,38 @@ namespace XFiles.Controls
                     Log.Verb("OnFsVideoMediaOpened: restored position {Pos}", FsVideoSession.Position);
                 }
                 EnumerateAllTracks();
+                _openedFullscreenVideo = openedItem;
+                UpdateVideoDisplayMode();
             });
+        }
+
+        private MediaPlaybackItem _openedFullscreenVideo;
+        private MediaPlaybackItem _displayVideo;
+
+        private async void UpdateVideoDisplayMode()
+        {
+            bool fullscreen = VideoFullScreenPanel.Visibility == Visibility.Visible;
+            var item = fullscreen ? _fsPlaybackItem : MediaPreview.OpenedVideoItem;
+            if (fullscreen && !ReferenceEquals(item, _openedFullscreenVideo)) item = null;
+            if (!fullscreen && !MediaPreview.IsPlayerActive && !ReferenceEquals(item, _displayVideo)) item = null;
+            if (ReferenceEquals(item, _displayVideo)) return;
+
+            var previousItem = _displayVideo;
+            _displayVideo = item;
+            try
+            {
+                string path = fullscreen ? _fsVideoPath ?? _fsNetworkPath
+                    : MediaPreview.CurrentFilePath ?? MediaPreview.CurrentNetworkVideoPath;
+                var (_, hdrActive) = await HdmiDisplayModeService.Instance.ApplyForVideoAsync(item, path);
+                if (hdrActive && ReferenceEquals(item, _displayVideo) && item != null &&
+                    VideoFullScreenPanel.Visibility == Visibility.Visible)
+                    ShowFsOsd("HDR10");
+            }
+            catch (Exception ex)
+            {
+                if (ReferenceEquals(item, _displayVideo)) _displayVideo = previousItem;
+                Log.Warn("UpdateVideoDisplayMode: failed to update native video output", ex);
+            }
         }
 
         private async void OnFsVideoMediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
@@ -373,6 +398,8 @@ namespace XFiles.Controls
                 Log.Warn("FsVideo: media failed error={Error} hresult={HResult} msg={Message}",
                     error.ToString(), hresult, message);
                 _fsVideoPlaying = false;
+                _openedFullscreenVideo = null;
+                UpdateVideoDisplayMode();
                 FSPlayPauseIcon.Glyph = "\uE768";
                 ShowFsOsd("PLAYBACK FAILED", "ms-appx:///Assets/Views/MillerColumnsPage/osd/osd-pause-48.png");
             });
@@ -678,6 +705,7 @@ namespace XFiles.Controls
             _fsOwnedVideoRemoteStream = null;
             _activeFsVideoPlayer = null;
             _fsPlaybackItem = null;
+            _openedFullscreenVideo = null;
             _fsVideoPlaying = false;
             _fsSubtitles?.Clear();
             _fsAudioTracks?.Clear();
@@ -736,6 +764,7 @@ namespace XFiles.Controls
             UpdateMediaPlayerFocusUI();
             UpdateDisplayRequest();
             UpdateBgmDucking();
+            UiTransitions.ReturnFromFullscreen(ColumnsGrid, PreviewMediaPanel);
         }
 
         private void ShowPreviewMediaPanelForHandoff(string displayName)
@@ -792,6 +821,7 @@ namespace XFiles.Controls
             _fsOwnedVideoRemoteStream = null;
             _activeFsVideoPlayer = null;
             _fsPlaybackItem = null;
+            _openedFullscreenVideo = null;
             _fsVideoPlaying = false;
             _fsSubtitles?.Clear();
             _fsAudioTracks?.Clear();
@@ -847,6 +877,7 @@ namespace XFiles.Controls
             UpdateMediaPlayerFocusUI();
             UpdateDisplayRequest();
             UpdateBgmDucking();
+            UiTransitions.ReturnFromFullscreen(ColumnsGrid, PreviewMediaPanel);
         }
 
         private async System.Threading.Tasks.Task HandleEditAsync(FileEntry entry)
@@ -1071,6 +1102,7 @@ namespace XFiles.Controls
                 FsOsdIcon.Visibility = Visibility.Collapsed;
             }
             FsOsdBorder.Visibility = Visibility.Visible;
+            UiTransitions.OsdPop(FsOsdBorder);
             var fadeIn = new Storyboard();
             var dur = new Duration(TimeSpan.FromMilliseconds(150));
             var anim = new DoubleAnimation { To = 1.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
@@ -1119,6 +1151,7 @@ namespace XFiles.Controls
                 FsAudioOsdIcon.Visibility = Visibility.Collapsed;
             }
             FsAudioOsdBorder.Visibility = Visibility.Visible;
+            UiTransitions.OsdPop(FsAudioOsdBorder);
             var fadeIn = new Storyboard();
             var dur = new Duration(TimeSpan.FromMilliseconds(150));
             var anim = new DoubleAnimation { To = 1.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
@@ -1166,6 +1199,7 @@ namespace XFiles.Controls
                 return;
 
             FsTrackInfoBorder.Visibility = Visibility.Visible;
+            UiTransitions.OsdPop(FsTrackInfoBorder);
             var fadeIn = new Storyboard();
             var dur = new Duration(TimeSpan.FromMilliseconds(200));
             var anim = new DoubleAnimation { To = 1.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
@@ -1703,24 +1737,10 @@ namespace XFiles.Controls
         private void ShowAudioFullscreenPanelSmoothly(bool wasAlreadyFullscreen)
         {
             AudioFullScreenPanel.Visibility = Visibility.Visible;
+            AudioFullScreenPanel.Opacity = 1.0;
             if (wasAlreadyFullscreen)
-            {
-                AudioFullScreenPanel.Opacity = 1.0;
                 return;
-            }
-            AudioFullScreenPanel.Opacity = 0.0;
-            var sb = new Storyboard();
-            var anim = new DoubleAnimation
-            {
-                From = 0.0,
-                To = 1.0,
-                Duration = new Duration(TimeSpan.FromMilliseconds(160)),
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-            };
-            Storyboard.SetTarget(anim, AudioFullScreenPanel);
-            Storyboard.SetTargetProperty(anim, "Opacity");
-            sb.Children.Add(anim);
-            sb.Begin();
+            UiTransitions.FullscreenEnter(AudioFullScreenPanel, 240);
         }
 
         private void SyncFsProgressFromAudioService()
@@ -2184,6 +2204,7 @@ namespace XFiles.Controls
                 _fullscreenProgressTimer.Stop();
             UpdateDisplayRequest();
             UpdateBgmDucking();
+            UiTransitions.ReturnFromFullscreen(ColumnsGrid, PreviewMediaPanel);
         }
 
         /// <summary>
@@ -2282,6 +2303,7 @@ namespace XFiles.Controls
             UpdateMediaPlayerFocusUI();
             UpdateDisplayRequest();
             UpdateBgmDucking();
+            UiTransitions.ReturnFromFullscreen(ColumnsGrid, PreviewMediaPanel);
         }
 
         public void ToggleAudioFullscreenPlayPause()

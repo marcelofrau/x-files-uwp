@@ -133,6 +133,7 @@ namespace XFiles.Controls
                         {
                             PreviewTextBlock.Text = _navigator.Preview.PreviewTextContent ?? "";
                             PreviewTextScroll.Visibility = Visibility.Visible;
+                            UiTransitions.PreviewReveal(PreviewTextScroll);
                         }
                         else if (FilePreviewService.IsSvgFile(ext))
                         {
@@ -169,6 +170,7 @@ namespace XFiles.Controls
                         }
                         PreviewStatus.Text = _navigator.Preview.PreviewFileType;
                         PreviewImagePanel.Visibility = Visibility.Visible;
+                        UiTransitions.PreviewReveal(PreviewImagePanel);
                         break;
 
                     case FilePreviewType.Pdf:
@@ -185,6 +187,7 @@ namespace XFiles.Controls
                             ? $"{_navigator.Preview.PreviewFileType} — 1/{pageCount} pages"
                             : _navigator.Preview.PreviewFileType;
                         PreviewImagePanel.Visibility = Visibility.Visible;
+                        UiTransitions.PreviewReveal(PreviewImagePanel);
                         break;
 
                     case FilePreviewType.Audio:
@@ -382,6 +385,7 @@ namespace XFiles.Controls
 
                         RomSizeText.Text = Formatting.FormatSize(_navigator.Preview.PreviewFileSize);
                         PreviewRomPanel.Visibility = Visibility.Visible;
+                        UiTransitions.PreviewReveal(PreviewRomPanel);
                         PreviewStatus.Text = hasGamelist
                             ? $"{romSystem} — {romFileType}"
                             : $"{romSystem} — {romFileType}";

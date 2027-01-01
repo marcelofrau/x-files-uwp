@@ -52,6 +52,7 @@ namespace XFiles.Controls
             ImageTranslate.Y = 0;
             ZoomText.Visibility = Visibility.Collapsed;
             Visibility = Visibility.Visible;
+            UiTransitions.FullscreenEnter(this, 220);
             _renderTimer.Start();
             Log.Info("ImageFullScreenOverlay: opened");
         }

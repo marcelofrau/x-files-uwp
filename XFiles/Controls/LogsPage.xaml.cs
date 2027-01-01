@@ -29,6 +29,7 @@ namespace XFiles.Controls
             Log.Info("LogsPage.Show: setting visibility, reading logs");
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
+            UiTransitions.OverlayPopIn(Overlay, 200);
             LoadingText.Visibility = Visibility.Visible;
             LogScroll.Visibility = Visibility.Collapsed;
             StatusText.Text = "";

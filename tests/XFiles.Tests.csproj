@@ -52,6 +52,7 @@
     <Compile Include="..\XFiles\Metadata\FilenameParser.cs" Link="Linked\Metadata\FilenameParser.cs" />
     <Compile Include="..\XFiles\Metadata\MetadataCacheDb.cs" Link="Linked\Metadata\MetadataCacheDb.cs" />
     <Compile Include="..\XFiles\Settings\PortableProfile.cs" Link="Linked\Settings\PortableProfile.cs" />
+    <Compile Include="..\XFiles\Services\VideoHdrDetector.cs" Link="Linked\Services\VideoHdrDetector.cs" />
     <Compile Include="..\XFiles\Network\NetworkProtocol.cs" Link="Linked\Network\NetworkProtocol.cs" />
     <Compile Include="..\XFiles\Network\NetworkServerConfig.cs" Link="Linked\Network\NetworkServerConfig.cs" />
     <Compile Include="..\XFiles\Network\NetworkUrl.cs" Link="Linked\Network\NetworkUrl.cs" />

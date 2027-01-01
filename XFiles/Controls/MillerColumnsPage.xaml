@@ -1832,90 +1832,97 @@
               Grid.Row="0" Grid.RowSpan="3"
               Background="{StaticResource AppMenuScrimBrush}"
               HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-            <Border Style="{StaticResource AppMenuPanelStyle}" VerticalAlignment="Center"
-                    MaxWidth="720" Margin="24">
-                <ScrollViewer VerticalScrollBarVisibility="Auto">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="1*" />
-                        <ColumnDefinition Width="1" />
-                        <ColumnDefinition Width="2*" />
-                    </Grid.ColumnDefinitions>
+            <Border x:Name="AboutCard" Style="{StaticResource AppMenuPanelStyle}"
+                    VerticalAlignment="Center" MaxWidth="800" Margin="24">
+                <Grid Padding="16">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="*" />
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
 
-                    <!-- Left: brand column -->
-                    <StackPanel Grid.Column="0" Grid.Row="0"
-                                VerticalAlignment="Center" Margin="16">
-                        <Image Source="ms-appx:///Assets/Wide310x150Logo.scale-200.png"
-                               MaxWidth="150" Stretch="Uniform"
-                               HorizontalAlignment="Center"
-                               Margin="0,0,0,8" />
-                        <TextBlock x:Name="AboutVersionText"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                                    FontSize="16" Foreground="{StaticResource XFilesAccentBrush}"
-                                   HorizontalAlignment="Center" />
-                        <TextBlock Text="Marcelo Frau"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                    FontSize="13" Foreground="{StaticResource XFilesForegroundBrush}"
-                                   HorizontalAlignment="Center"
-                                   Margin="0,5,0,0" />
-                        <TextBlock Text="GPL-3.0-only"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                    FontSize="12" Foreground="{StaticResource XFilesTextMutedBrush}"
-                                   HorizontalAlignment="Center"
-                                   Margin="0,3,0,0" />
-                    </StackPanel>
+                    <ScrollViewer x:Name="AboutScroll" VerticalScrollBarVisibility="Auto">
+                        <StackPanel Spacing="16">
+                            <Border CornerRadius="8" BorderThickness="1" BorderBrush="{StaticResource XFilesBorderBrush}">
+                                <Grid>
+                                    <Grid.Background>
+                                        <LinearGradientBrush StartPoint="0,1" EndPoint="1,0">
+                                            <GradientStop Color="#FF10171A" Offset="0" />
+                                            <GradientStop Color="#FF263A21" Offset="1" />
+                                        </LinearGradientBrush>
+                                    </Grid.Background>
+                                    <Grid Padding="18" ColumnSpacing="16">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Image Source="ms-appx:///Assets/Wide310x150Logo.scale-200.png"
+                                               Width="114" Stretch="Uniform" VerticalAlignment="Center" />
+                                        <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                                            <TextBlock Text="FIELD FILE / 001" Style="{StaticResource AppMenuSectionStyle}" />
+                                            <TextBlock Text="X-Files" Style="{StaticResource AppMenuTitleStyle}" FontSize="32"
+                                                       AutomationProperties.HeadingLevel="Level1" />
+                                            <TextBlock Text="A gamepad-first file browser for Xbox" Foreground="#FFE2E9DC"
+                                                       Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap" />
+                                            <TextBlock x:Name="AboutVersionText" FontSize="13"
+                                                       Foreground="{StaticResource XFilesAccentBrush}"
+                                                       Style="{StaticResource AppMenuLabelStyle}" />
+                                        </StackPanel>
+                                    </Grid>
+                                    <Border x:Name="AboutScanLine" Height="2" VerticalAlignment="Top"
+                                            Opacity="0" IsHitTestVisible="False"
+                                            Background="{StaticResource XFilesAccentBrush}">
+                                        <Border.RenderTransform>
+                                            <TranslateTransform />
+                                        </Border.RenderTransform>
+                                    </Border>
+                                </Grid>
+                            </Border>
 
-                    <Border Grid.Column="1" Background="{StaticResource XFilesBorderBrush}" Margin="0,16" />
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="2*" />
+                                    <ColumnDefinition Width="3*" />
+                                </Grid.ColumnDefinitions>
+                                <Border Background="{StaticResource XFilesBorderBrush}" Width="1"
+                                        HorizontalAlignment="Right" Margin="0,1,-8,1" />
+                                <StackPanel Padding="4,2" Spacing="5">
+                                    <TextBlock Text="CREATED BY" Style="{StaticResource AppMenuSectionStyle}" />
+                                    <TextBlock Text="Marcelo Frau" Style="{StaticResource AppMenuTitleStyle}" FontSize="20" />
+                                    <TextBlock Text="Open source · GPL-3.0" Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap" />
+                                    <HyperlinkButton x:Name="AboutGithubLink" NavigateUri="https://github.com/marcelofrau/x-files-uwp"
+                                                     Style="{StaticResource AppMenuLinkStyle}" Content="Project on GitHub" />
+                                    <HyperlinkButton x:Name="AboutYaziLink" NavigateUri="https://github.com/sxyazi/yazi"
+                                                     Style="{StaticResource AppMenuLinkStyle}" Content="Inspired by yazi" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Padding="8,2" Spacing="6">
+                                    <TextBlock Text="ACKNOWLEDGMENTS" Style="{StaticResource AppMenuSectionStyle}" />
+                                    <TextBlock Style="{StaticResource AppMenuLabelStyle}" TextWrapping="Wrap">
+                                        <Run Text="emulationrevival" Foreground="{StaticResource XFilesAccentBrush}" />
+                                        <Run Text=" — testing, encouragement, and Xbox homebrew." />
+                                    </TextBlock>
+                                    <TextBlock Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap">
+                                        <Run Text="alouisious" Foreground="{StaticResource XFilesAccentBrush}" />
+                                        <Run Text=" — feature ideas and feedback." />
+                                    </TextBlock>
+                                    <TextBlock Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap">
+                                        <Run Text="MewLew, Caorthann &amp; DanP142" Foreground="{StaticResource XFilesAccentBrush}" />
+                                        <Run Text=" — community support." />
+                                    </TextBlock>
+                                    <TextBlock Text="Thanks to the Papirus team for the file icons, and to everyone who reports bugs and tries new builds."
+                                               Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Grid>
+                        </StackPanel>
+                    </ScrollViewer>
 
-                    <!-- Right: links, inspirations, acknowledgements -->
-                    <StackPanel Grid.Column="2" Grid.Row="0"
-                                VerticalAlignment="Center" Margin="16">
-                        <TextBlock Text="About X-Files" Style="{StaticResource AppMenuTitleStyle}"
-                                   AutomationProperties.HeadingLevel="Level1" Margin="0,0,0,8" />
-
-                        <HyperlinkButton x:Name="AboutGithubLink"
-                                         NavigateUri="https://github.com/marcelofrau/x-files-uwp"
-                                         HorizontalAlignment="Left"
-                                         Style="{StaticResource AppMenuLinkStyle}">
-                            <TextBlock Text="Project on GitHub" TextWrapping="Wrap" />
-                        </HyperlinkButton>
-
-                        <!-- Inspirations -->
-                        <HyperlinkButton x:Name="AboutYaziLink"
-                                         NavigateUri="https://github.com/sxyazi/yazi"
-                                         HorizontalAlignment="Left"
-                                         Style="{StaticResource AppMenuLinkStyle}">
-                            <TextBlock Text="Inspired by yazi" TextWrapping="Wrap" />
-                        </HyperlinkButton>
-
-                        <TextBlock Text="Miller column navigation, keyboard-driven UX"
-                                   Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap" />
-
-                        <!-- Acknowledgements -->
-                        <TextBlock Text="COMMUNITY"
-                                   Style="{StaticResource AppMenuSectionStyle}" Margin="0,12,0,4" />
-
-                        <TextBlock Text="Thanks to the emulationrevival community"
-                                   Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap" />
-
-                        <TextBlock Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap">
-                            <Run Text="alouisious" Foreground="#FF93C43C" FontWeight="Bold" /> — features &amp; ideas
-                        </TextBlock>
-
-                        <TextBlock Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap">
-                            <Run Text="MewLew" Foreground="#FF93C43C" FontWeight="Bold" />, <Run Text="Caorthann" Foreground="#FF93C43C" FontWeight="Bold" />, <Run Text="DanP142" Foreground="#FF93C43C" FontWeight="Bold" /> — support &amp; homebrew community
-                        </TextBlock>
-                    </StackPanel>
-
-                    <!-- Footer -->
-                    <Border Grid.Row="1" Grid.ColumnSpan="3" Margin="16,0,16,12" Padding="0,8,0,0"
+                    <Border Grid.Row="1" Margin="0,12,0,0" Padding="4,10,4,0"
                             BorderBrush="{StaticResource XFilesBorderBrush}" BorderThickness="0,1,0,0">
                       <StackPanel Spacing="6">
                         <StackPanel Orientation="Horizontal" Spacing="6">
+                            <Image Source="ms-appx:///Assets/GamepadButtons/abxy/a.png"
+                                   Width="14" Height="14" VerticalAlignment="Center" />
+                            <TextBlock Text="Open link" Style="{StaticResource AppMenuCaptionStyle}"
+                                       VerticalAlignment="Center" Margin="0,0,14,0" />
                             <Image Source="ms-appx:///Assets/GamepadButtons/abxy/b.png"
                                    Width="14" Height="14" Stretch="Uniform"
                                    VerticalAlignment="Center" />
@@ -1934,7 +1941,6 @@
                       </StackPanel>
                     </Border>
                 </Grid>
-                </ScrollViewer>
             </Border>
         </Grid>
 

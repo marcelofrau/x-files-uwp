@@ -129,6 +129,8 @@ namespace XFiles.Controls
         }
 
         public MediaPlaybackItem CurrentPlaybackItem => _currentPlaybackItem;
+        internal MediaPlaybackItem OpenedVideoItem => _videoOpened && !_videoHandedOff ? _currentPlaybackItem : null;
+        internal string CurrentNetworkVideoPath => _currentNetworkPath;
         public List<SubtitleTrack> CurrentSubtitleTracks => _currentSubtitleTracks;
         public List<AudioTrackInfo> CurrentAudioTracks => _currentAudioTracks;
         public int CurrentSubtitleTrackIndex => _currentSubtitleIndex;

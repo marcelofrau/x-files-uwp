@@ -239,6 +239,7 @@ namespace XFiles.Controls
 
         private void UpdateDisplayRequest()
         {
+            UpdateVideoDisplayMode();
             bool shouldKeepAlive = _isMediaPlayerActive
                 || AudioFullScreenPanel.Visibility == Visibility.Visible
                 || VideoFullScreenPanel.Visibility == Visibility.Visible;

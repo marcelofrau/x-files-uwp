@@ -188,6 +188,7 @@
     <Compile Include="Controls\MillerColumnsPage.Media.cs" />
     <Compile Include="Controls\MillerColumnsPage.RomCover.cs" />
     <Compile Include="Controls\MillerColumnsPage.Error.cs" />
+    <Compile Include="Controls\UiTransitions.cs" />
     <Compile Include="Controls\Converters.cs" />
     <Compile Include="Controls\FileActionSheet.xaml.cs">
       <DependentUpon>FileActionSheet.xaml</DependentUpon>
@@ -284,6 +285,8 @@
     <Compile Include="Services\PortalModels.cs" />
     <Compile Include="Services\PortalCore.cs" />
     <Compile Include="Services\PortalCache.cs" />
+    <Compile Include="Services\VideoHdrDetector.cs" />
+    <Compile Include="Services\HdmiDisplayModeService.cs" />
     <Compile Include="Network\NetworkProtocol.cs" />
     <Compile Include="Network\NetworkServerConfig.cs" />
     <Compile Include="Network\NetworkUrl.cs" />

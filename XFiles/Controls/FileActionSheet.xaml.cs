@@ -530,6 +530,7 @@ namespace XFiles.Controls
 
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
+            UiTransitions.OverlayPopIn(Overlay, 190);
 
             ActionList.SelectedIndex = 0;
             ActionList.Focus(FocusState.Programmatic);
@@ -569,6 +570,7 @@ namespace XFiles.Controls
 
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
+            UiTransitions.OverlayPopIn(Overlay, 190);
 
             ActionList.SelectedIndex = 0;
             ActionList.Focus(FocusState.Programmatic);
@@ -632,6 +634,7 @@ namespace XFiles.Controls
 
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
+            UiTransitions.OverlayPopIn(Overlay, 190);
 
             ActionList.SelectedIndex = 0;
             ActionList.Focus(FocusState.Programmatic);
@@ -683,6 +686,7 @@ namespace XFiles.Controls
 
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
+            UiTransitions.OverlayPopIn(Overlay, 190);
 
             ActionList.SelectedIndex = 0;
             ActionList.Focus(FocusState.Programmatic);
@@ -725,6 +729,7 @@ namespace XFiles.Controls
 
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
+            UiTransitions.OverlayPopIn(Overlay, 190);
 
             ActionList.SelectedIndex = 0;
             ActionList.Focus(FocusState.Programmatic);
@@ -866,6 +871,7 @@ namespace XFiles.Controls
 
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
+            UiTransitions.OverlayPopIn(Overlay, 190);
 
             ActionList.SelectedIndex = 0;
             ActionList.Focus(FocusState.Programmatic);

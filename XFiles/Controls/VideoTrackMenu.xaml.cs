@@ -94,6 +94,7 @@ namespace XFiles.Controls
 
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
+            UiTransitions.OverlayPopIn(Overlay, 190);
 
             OptionsList.ItemsSource = _optionItems;
             OptionsList.SelectedIndex = 0;
@@ -269,7 +270,7 @@ namespace XFiles.Controls
             OptionsPanel.Visibility = Visibility.Visible;
             SubtitlesPanel.Visibility = Visibility.Collapsed;
             AudioPanel.Visibility = Visibility.Collapsed;
-            BackHintText.Text = "Select";
+            BackHintText.Text = "Close";
         }
 
         private void ShowSubtitlesView()

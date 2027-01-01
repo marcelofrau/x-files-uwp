@@ -112,6 +112,7 @@ namespace XFiles.Controls
             _tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
+            UiTransitions.OverlayPopIn(Overlay, 180);
             if (isShareConsent)
             {
                 YesIcon.Source = new Windows.UI.Xaml.Media.Imaging.BitmapImage(

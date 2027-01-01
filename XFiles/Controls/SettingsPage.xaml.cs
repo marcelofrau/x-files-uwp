@@ -257,6 +257,7 @@ namespace XFiles.Controls
             SetStatus("Loading settings…");
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
+            UiTransitions.OverlayPopIn(Overlay, 200);
 
             await UpdateAsync(async () =>
             {

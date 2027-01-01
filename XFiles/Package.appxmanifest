@@ -9,7 +9,7 @@
   <Identity
     Name="XFiles.Xbox"
     Publisher="CN=ChangeMe"
-    Version="2.0.0.1561" />
+    Version="2.0.0.1575" />
 
   <mp:PhoneIdentity PhoneProductId="00000000-0000-0000-0000-000000000000" PhonePublisherId="00000000-0000-0000-0000-000000000000"/>
 
@@ -68,6 +68,7 @@
     <rescap:Capability Name="broadFileSystemAccess" />
     <rescap:Capability Name="runFullTrust" />
     <rescap:Capability Name="expandedResources" />
+    <rescap:Capability Name="hevcPlayback" />
   </Capabilities>
 
 </Package>

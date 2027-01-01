@@ -66,6 +66,7 @@ namespace XFiles.Controls
         {
             _tcs = new TaskCompletionSource<StartMenuItem?>(TaskCreationOptions.RunContinuationsAsynchronously);
             Visibility = Visibility.Visible;
+            UiTransitions.OverlayPopIn(this, 200);
             ShowMenu(false);
             return _tcs.Task;
         }
