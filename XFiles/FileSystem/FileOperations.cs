@@ -97,7 +97,17 @@ namespace XFiles.FileSystem
             uint dwAdditionalFlags);
 
         private static bool MoveFileCompat(string src, string dst) => MoveFileFromAppW(src, dst) || MoveFileW(src, dst);
-        private static bool DeleteFileCompat(string path) => DeleteFileFromAppW(path) || DeleteFileW(path);
+        private static bool DeleteFileCompat(string path)
+        {
+            if (DeleteFileFromAppW(path) || DeleteFileW(path)) return true;
+            if (Marshal.GetLastWin32Error() == 5) // ERROR_ACCESS_DENIED — may be FILE_ATTRIBUTE_READONLY
+            {
+                const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+                if (SetFileAttributesFromAppW(path, FILE_ATTRIBUTE_NORMAL) || SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL))
+                    return DeleteFileFromAppW(path) || DeleteFileW(path);
+            }
+            return false;
+        }
         private static bool RemoveDirectoryCompat(string path) => RemoveDirectoryFromAppW(path) || RemoveDirectoryW(path);
         private static bool CreateDirectoryCompat(string path) => CreateDirectoryFromAppW(path, IntPtr.Zero) || CreateDirectoryW(path, IntPtr.Zero);
 
@@ -486,7 +496,8 @@ namespace XFiles.FileSystem
             public long TotalBytes;
         }
 
-        private const int CopyChunkSize = 1024 * 1024; // 1MB
+        private const int CopyChunkSize = 4 * 1024 * 1024; // 4MB sequential copy buffer (NVMe/USB3)
+        private const int ArchiveChunkSize = 1024 * 1024; // 1MB archive extract/zip buffer
 
         // Per-file summary goes to Info level when the file is large or the copy is
         // slow enough to be interesting; small/fast files log the same line at Debug.
@@ -617,6 +628,7 @@ namespace XFiles.FileSystem
         {
             try
             {
+                bool cancelled = false;
                 using (var readStream = Win32FileStream.OpenRead(sourcePath, out int readErr))
                 {
                     if (readStream == null)
@@ -649,7 +661,11 @@ namespace XFiles.FileSystem
                         {
                             do
                             {
-                                if (token.IsCancellationRequested) return OperationResult.Cancelled;
+                                if (token.IsCancellationRequested)
+                                {
+                                    cancelled = true;
+                                    break;
+                                }
 
                                 long readStart = Stopwatch.GetTimestamp();
                                 bytesRead = readStream.Read(buffer, 0, CopyChunkSize);
@@ -663,9 +679,11 @@ namespace XFiles.FileSystem
                                     totalCopied += bytesRead;
                                     stats.TrackChunk(bytesRead, readTicks, writeTicks);
 
+#if TRANSFER_CHUNK_DEBUG
                                     Log.Verb("Transfer.Copy: {File} chunk #{Chunks} {Bytes}B read {ReadMs:0.00}ms write {WriteMs:0.00}ms",
                                         fileName, stats.ChunkCount, bytesRead,
                                         readTicks * 1000.0 / Stopwatch.Frequency, writeTicks * 1000.0 / Stopwatch.Frequency);
+#endif
 
                                     long now = Stopwatch.GetTimestamp();
                                     double elapsedMs = (now - lastReport) * 1000.0 / Stopwatch.Frequency;
@@ -701,6 +719,11 @@ namespace XFiles.FileSystem
                             ArrayPool<byte>.Shared.Return(buffer);
                         }
                     }
+                }
+                if (cancelled)
+                {
+                    try { DeleteFileCompat(destPath); } catch { }
+                    return OperationResult.Cancelled;
                 }
                 return OperationResult.Success;
             }
@@ -1209,6 +1232,12 @@ namespace XFiles.FileSystem
 
                     string fileName = Path.GetFileName(sourcePath);
                     string destPath = Path.Combine(destDir, fileName);
+                    if (ArchivePathGuard.IsSamePath(sourcePath, destPath))
+                    {
+                        Log.Dbg("FileOperations.Move: source and destination are the same path ({Path}), no-op", sourcePath);
+                        return OperationResult.Success;
+                    }
+
                     if (conflict != null && CheckPathType(destPath) != null)
                     {
                         destPath = await ResolveConflictAsync(destPath, conflict, token);
@@ -1484,9 +1513,22 @@ namespace XFiles.FileSystem
                     string dir = Path.GetDirectoryName(path);
                     string newPath = Path.Combine(dir, newName);
 
+                    if (string.Equals(path, newPath, StringComparison.Ordinal))
+                        return OperationResult.Success;
+
                     Log.Info("FileOperations.Rename: {Old} -> {New}", path, newPath);
 
                     bool ok = MoveFileCompat(path, newPath);
+                    if (!ok && string.Equals(path, newPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Case-only rename on FAT32/exFAT/NTFS: hop through a temporary name.
+                        string tempPath = Path.Combine(dir, $".xfiles_ren_{Guid.NewGuid():N}");
+                        if (MoveFileCompat(path, tempPath))
+                        {
+                            ok = MoveFileCompat(tempPath, newPath);
+                            if (!ok) MoveFileCompat(tempPath, path);
+                        }
+                    }
                     if (!ok)
                     {
                         int err = Marshal.GetLastWin32Error();
@@ -1866,6 +1908,10 @@ namespace XFiles.FileSystem
 
                         // Reset stream for extraction pass
                         stream.Seek(0, SeekOrigin.Begin);
+                        var createdDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var extractBuffer = ArrayPool<byte>.Shared.Rent(ArchiveChunkSize);
+                        try
+                        {
                         using (var archive2 = OpenArchive(stream, password))
                         {
                             foreach (var entry in archive2.Entries)
@@ -1918,11 +1964,12 @@ namespace XFiles.FileSystem
                                     TotalBytes = totalBytes
                                 });
 
-                                // Ensure full parent directory tree exists (handles nested entries without explicit dir records)
+                                // Ensure full parent directory tree exists (cached to skip repeated P/Invokes)
                                 string entryParentDir = System.IO.Path.GetDirectoryName(entryDestPath);
-                                if (entryParentDir != null && CheckPathType(entryParentDir) == null)
+                                if (entryParentDir != null && createdDirs.Add(entryParentDir))
                                 {
-                                    EnsureDirectoryTreeCompat(entryParentDir);
+                                    if (CheckPathType(entryParentDir) == null)
+                                        EnsureDirectoryTreeCompat(entryParentDir);
                                 }
 
                                 // Extract with cancel support via chunked copy
@@ -1949,7 +1996,6 @@ namespace XFiles.FileSystem
                                             continue;
                                         }
 
-                                        var buffer = new byte[CopyChunkSize];
                                         long entryCopied = 0;
                                         long entrySize = (long)entry.Size;
                                         int bytesRead;
@@ -1963,10 +2009,10 @@ namespace XFiles.FileSystem
                                                 break;
                                             }
 
-                                            bytesRead = entryStream.Read(buffer, 0, CopyChunkSize);
+                                            bytesRead = entryStream.Read(extractBuffer, 0, ArchiveChunkSize);
                                             if (bytesRead > 0)
                                             {
-                                                writeStream.Write(buffer, 0, bytesRead);
+                                                writeStream.Write(extractBuffer, 0, bytesRead);
                                                 entryCopied += bytesRead;
 
                                                 long now = Stopwatch.GetTimestamp();
@@ -1999,6 +2045,11 @@ namespace XFiles.FileSystem
                                 completedFiles++;
                                 completedBytes += (long)entry.Size;
                             }
+                        }
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(extractBuffer);
                         }
 
                     progress?.Report(new OperationProgress
@@ -2178,7 +2229,9 @@ namespace XFiles.FileSystem
                                         return Fail($"Cannot create \"{destPath}\" ({Win32ErrorHint(err)}). The destination folder may not exist or may be read-only.");
                                     }
 
-                                    var buffer = new byte[CopyChunkSize];
+                                    var buffer = ArrayPool<byte>.Shared.Rent(ArchiveChunkSize);
+                                    try
+                                    {
                                     long entryCopied = 0;
                                     long entrySize = (long)entry.Size;
                                     int bytesRead;
@@ -2192,7 +2245,7 @@ namespace XFiles.FileSystem
                                             break;
                                         }
 
-                                        bytesRead = entryStream.Read(buffer, 0, CopyChunkSize);
+                                        bytesRead = entryStream.Read(buffer, 0, ArchiveChunkSize);
                                         if (bytesRead > 0)
                                         {
                                             writeStream.Write(buffer, 0, bytesRead);
@@ -2214,6 +2267,11 @@ namespace XFiles.FileSystem
                                         }
                                     }
                                     while (bytesRead > 0);
+                                    }
+                                    finally
+                                    {
+                                        ArrayPool<byte>.Shared.Return(buffer);
+                                    }
                                 }
                             }
 
@@ -2453,6 +2511,121 @@ namespace XFiles.FileSystem
             });
         }
 
+        private static readonly HashSet<string> PreCompressedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".zip", ".7z", ".rar", ".gz", ".bz2", ".xz", ".zst", ".lz4", ".cab",
+            ".mp4", ".mkv", ".m4v", ".webm", ".mov", ".avi", ".wmv",
+            ".mp3", ".aac", ".m4a", ".ogg", ".opus", ".flac", ".wma",
+            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif",
+            ".chd", ".rvz", ".cso", ".pbp", ".rsn", ".apk", ".msix", ".appx", ".docx", ".xlsx", ".pptx", ".pdf"
+        };
+
+        private static System.IO.Compression.CompressionLevel PickZipCompressionLevel(string filePath)
+        {
+            string ext = Path.GetExtension(filePath);
+            return !string.IsNullOrEmpty(ext) && PreCompressedExtensions.Contains(ext)
+                ? System.IO.Compression.CompressionLevel.NoCompression
+                : System.IO.Compression.CompressionLevel.Fastest;
+        }
+
+        private static OperationResult WriteZipStreaming(
+            List<(string FullPath, string EntryName, long Size)> entries,
+            string zipPath,
+            IProgress<OperationProgress> progress,
+            CancellationToken token)
+        {
+            long totalBytes = 0;
+            for (int i = 0; i < entries.Count; i++)
+                totalBytes += Math.Max(0, entries[i].Size);
+
+            using (var writeStream = Win32FileWriteStream.Create(zipPath, out int writeErr))
+            {
+                if (writeStream == null)
+                {
+                    Log.Warn("FileOperations.WriteZipStreaming: cannot create zip file {Path} (Win32 {Err})", zipPath, writeErr);
+                    return Fail($"Cannot write the ZIP file \"{zipPath}\" ({Win32ErrorHint(writeErr)}). Check that the destination is writable and has enough free space.");
+                }
+
+                var buffer = ArrayPool<byte>.Shared.Rent(ArchiveChunkSize);
+                try
+                {
+                    using (var bufferedOut = new BufferedStream(writeStream, ArchiveChunkSize))
+                    using (var zip = new System.IO.Compression.ZipArchive(bufferedOut, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+                    {
+                        long processedBytes = 0;
+                        var lastReport = Stopwatch.GetTimestamp();
+
+                        for (int i = 0; i < entries.Count; i++)
+                        {
+                            if (token.IsCancellationRequested)
+                                throw new OperationCanceledException(token);
+
+                            var item = entries[i];
+                            string entryName = item.EntryName.Replace('\\', '/').TrimStart('/');
+                            var level = PickZipCompressionLevel(item.FullPath);
+
+                            using (var srcStream = Win32FileStream.OpenRead(item.FullPath))
+                            {
+                                if (srcStream == null)
+                                {
+                                    Log.Warn("FileOperations.WriteZipStreaming: cannot read {Path}", item.FullPath);
+                                    continue;
+                                }
+
+                                var zipEntry = zip.CreateEntry(entryName, level);
+                                using (var dstStream = zipEntry.Open())
+                                {
+                                    int bytesRead;
+                                    while ((bytesRead = srcStream.Read(buffer, 0, ArchiveChunkSize)) > 0)
+                                    {
+                                        if (token.IsCancellationRequested)
+                                            throw new OperationCanceledException(token);
+
+                                        dstStream.Write(buffer, 0, bytesRead);
+                                        processedBytes += bytesRead;
+
+                                        long now = Stopwatch.GetTimestamp();
+                                        double elapsedMs = (now - lastReport) * 1000.0 / Stopwatch.Frequency;
+                                        if (elapsedMs >= 100 || processedBytes >= totalBytes)
+                                        {
+                                            lastReport = now;
+                                            progress?.Report(new OperationProgress
+                                            {
+                                                FileName = entryName,
+                                                FileIndex = i + 1,
+                                                FileTotal = entries.Count,
+                                                BytesCopied = processedBytes,
+                                                TotalBytes = totalBytes,
+                                                PercentComplete = totalBytes > 0
+                                                    ? Math.Min(100.0, (double)processedBytes / totalBytes * 100.0)
+                                                    : (double)(i + 1) / Math.Max(1, entries.Count) * 100.0
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        progress?.Report(new OperationProgress
+                        {
+                            FileName = "Finalizing...",
+                            FileIndex = entries.Count,
+                            FileTotal = entries.Count,
+                            BytesCopied = processedBytes,
+                            TotalBytes = totalBytes,
+                            PercentComplete = 100.0
+                        });
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+            }
+
+            return OperationResult.Success;
+        }
+
         public static async Task<OperationResult> CreateZipAsync(string sourcePath, string zipPath, IProgress<OperationProgress> progress = null, CancellationToken token = default)
         {
             return await Task.Run(() =>
@@ -2465,96 +2638,41 @@ namespace XFiles.FileSystem
                     Log.Info("FileOperations.CreateZip: {Source} -> {Zip}", sourcePath, zipPath);
                     var started = DateTime.UtcNow;
 
-                    using (var archive = SharpCompress.Archives.Zip.ZipArchive.Create())
+                    var pathType = CheckPathType(sourcePath);
+                    Log.Info("FileOperations.CreateZip: pathType={Type}", pathType ?? "null");
+
+                    var entries = new List<(string FullPath, string EntryName, long Size)>();
+                    if (pathType == "file")
                     {
-                        var pathType = CheckPathType(sourcePath);
-                        Log.Info("FileOperations.CreateZip: pathType={Type}", pathType ?? "null");
-
-                        // SharpCompress reads entry streams lazily during SaveTo, so the
-                        // streams must stay open until after SaveZipWithProgress completes.
-                        var openStreams = new List<Stream>();
-                        try
+                        entries.Add((sourcePath, Path.GetFileName(sourcePath), GetFileSizePInvoke(sourcePath)));
+                    }
+                    else if (pathType == "directory")
+                    {
+                        var files = EnumerateFilesRecursive(sourcePath);
+                        Log.Info("FileOperations.CreateZip: enumerated {Count} files from {Source}", files.Count, sourcePath);
+                        string trimmedSource = sourcePath.TrimEnd('\\', '/');
+                        foreach (var file in files)
                         {
-                            if (pathType == "file")
-                            {
-                                var fileName = System.IO.Path.GetFileName(sourcePath);
-                                var stream = Win32FileStream.OpenRead(sourcePath);
-                                if (stream == null)
-                                {
-                                    Log.Warn("FileOperations.CreateZip: cannot read {Path}", sourcePath);
-                                    return Fail($"Cannot read \"{sourcePath}\" to add it to the ZIP.");
-                                }
-                                openStreams.Add(stream);
-                                archive.AddEntry(fileName, stream);
-                                Log.Verb("FileOperations.CreateZip: added {Entry} ({Size} bytes)", fileName, stream.Length);
-
-                                progress?.Report(new OperationProgress
-                                {
-                                    FileName = fileName,
-                                    PercentComplete = -1
-                                });
-                            }
-                            else if (pathType == "directory")
-                            {
-                                var files = EnumerateFilesRecursive(sourcePath);
-                                Log.Info("FileOperations.CreateZip: enumerated {Count} files from {Source}", files.Count, sourcePath);
-                                int fileIndex = 0;
-                                foreach (var file in files)
-                                {
-                                    if (token.IsCancellationRequested) return OperationResult.Cancelled;
-
-                                    var entryName = file.Substring(sourcePath.Length + 1);
-                                    var stream = Win32FileStream.OpenRead(file);
-                                    if (stream == null)
-                                    {
-                                        Log.Warn("FileOperations.CreateZip: cannot read {Path}", file);
-                                        continue;
-                                    }
-                                    openStreams.Add(stream);
-                                    archive.AddEntry(entryName, stream);
-                                    Log.Verb("FileOperations.CreateZip: added {Entry} ({Size} bytes)", entryName, stream.Length);
-
-                                    fileIndex++;
-                                    progress?.Report(new OperationProgress
-                                    {
-                                        FileName = entryName,
-                                        PercentComplete = -1,
-                                        FileIndex = fileIndex,
-                                        FileTotal = files.Count
-                                    });
-                                }
-                                Log.Info("FileOperations.CreateZip: added {Count} entries total", fileIndex);
-                            }
-                            else
-                            {
-                                Log.Warn("FileOperations.CreateZip: source not found {Source}", sourcePath);
-                                return Fail($"Source \"{sourcePath}\" was not found, so nothing was zipped.");
-                            }
-
-                            long zipTotal = 0;
-                            if (pathType == "file")
-                            {
-                                zipTotal = GetFileSizePInvoke(sourcePath);
-                            }
-                            else if (pathType == "directory")
-                            {
-                                var filesForTotal = EnumerateFilesRecursive(sourcePath);
-                                foreach (var f in filesForTotal) zipTotal += GetFileSizePInvoke(f);
-                            }
-
-                            if (!SaveZipWithProgress(archive, zipPath, zipTotal, progress, token))
-                            {
-                                Log.Warn("FileOperations.CreateZip: cannot create zip file {Path}", zipPath);
-                                return Fail($"Cannot write the ZIP file \"{zipPath}\". Check that the destination is writable and has enough free space.");
-                            }
-                        }
-                        finally
-                        {
-                            foreach (var s in openStreams) s.Dispose();
+                            if (token.IsCancellationRequested) return OperationResult.Cancelled;
+                            string entryName = file.Substring(trimmedSource.Length + 1);
+                            entries.Add((file, entryName, GetFileSizePInvoke(file)));
                         }
                     }
+                    else
+                    {
+                        Log.Warn("FileOperations.CreateZip: source not found {Source}", sourcePath);
+                        return Fail($"Source \"{sourcePath}\" was not found, so nothing was zipped.");
+                    }
 
-                    Log.Info("FileOperations.CreateZip: done — {Zip} ({Size} bytes) in {Ms}ms", zipPath, GetFileSizePInvoke(zipPath), (DateTime.UtcNow - started).TotalMilliseconds);
+                    var result = WriteZipStreaming(entries, zipPath, progress, token);
+                    if (result != OperationResult.Success)
+                    {
+                        CleanupFailedZip(zipPath);
+                        return result;
+                    }
+
+                    Log.Info("FileOperations.CreateZip: done — {Zip} ({Size} bytes) in {Ms:0}ms",
+                        zipPath, GetFileSizePInvoke(zipPath), (DateTime.UtcNow - started).TotalMilliseconds);
                     return OperationResult.Success;
                 }
                 catch (OperationCanceledException)
@@ -2574,6 +2692,7 @@ namespace XFiles.FileSystem
 
         /// <summary>
         /// Create a ZIP archive from multiple source paths (files and/or directories).
+        /// Streams one file handle at a time using native zlib Deflate (Store for already-compressed files).
         /// </summary>
         public static async Task<OperationResult> CreateZipAsync(List<string> sourcePaths, string zipPath, IProgress<OperationProgress> progress = null, CancellationToken token = default)
         {
@@ -2587,82 +2706,40 @@ namespace XFiles.FileSystem
                     Log.Info("FileOperations.CreateZip(multi): {Count} sources -> {Zip}", sourcePaths.Count, zipPath);
                     var started = DateTime.UtcNow;
 
-                    using (var archive = SharpCompress.Archives.Zip.ZipArchive.Create())
+                    var entries = new List<(string FullPath, string EntryName, long Size)>();
+                    foreach (var sourcePath in sourcePaths)
                     {
-                        int fileIndex = 0;
-                        var allEntries = new List<(string FullPath, string EntryName)>();
-
-                        foreach (var sourcePath in sourcePaths)
+                        if (token.IsCancellationRequested) return OperationResult.Cancelled;
+                        var pathType = CheckPathType(sourcePath);
+                        Log.Verb("FileOperations.CreateZip(multi): source {Source} type={Type}", sourcePath, pathType ?? "null");
+                        if (pathType == "file")
                         {
-                            var pathType = CheckPathType(sourcePath);
-                            Log.Verb("FileOperations.CreateZip(multi): source {Source} type={Type}", sourcePath, pathType ?? "null");
-                            if (pathType == "file")
+                            entries.Add((sourcePath, Path.GetFileName(sourcePath), GetFileSizePInvoke(sourcePath)));
+                        }
+                        else if (pathType == "directory")
+                        {
+                            foreach (var f in EnumerateFilesRecursive(sourcePath))
                             {
-                                allEntries.Add((sourcePath, System.IO.Path.GetFileName(sourcePath)));
-                            }
-                            else if (pathType == "directory")
-                            {
-                                foreach (var f in EnumerateFilesRecursive(sourcePath))
-                                {
-                                    string relName = ArchivePathGuard.BuildRelativeZipEntryName(sourcePath, f, includeRootFolderName: true);
-                                    allEntries.Add((f, relName));
-                                }
-                            }
-                            else
-                            {
-                                Log.Warn("FileOperations.CreateZip(multi): source not found {Source}", sourcePath);
+                                string relName = ArchivePathGuard.BuildRelativeZipEntryName(sourcePath, f, includeRootFolderName: true);
+                                entries.Add((f, relName, GetFileSizePInvoke(f)));
                             }
                         }
-                        Log.Info("FileOperations.CreateZip(multi): {Count} files to compress", allEntries.Count);
-
-                        // SharpCompress reads entry streams lazily during SaveTo, so the
-                        // streams must stay open until after SaveZipWithProgress completes.
-                        var openStreams = new List<Stream>();
-                        try
+                        else
                         {
-                            long zipTotal = 0;
-                            foreach (var item in allEntries)
-                            {
-                                if (token.IsCancellationRequested) return OperationResult.Cancelled;
-
-                                string file = item.FullPath;
-                                string entryName = item.EntryName;
-
-                                var stream = Win32FileStream.OpenRead(file);
-                                if (stream == null)
-                                {
-                                    Log.Warn("FileOperations.CreateZip(multi): cannot read {Path}", file);
-                                    continue;
-                                }
-                                openStreams.Add(stream);
-                                zipTotal += stream.Length;
-                                archive.AddEntry(entryName, stream);
-                                Log.Verb("FileOperations.CreateZip(multi): added {Entry} ({Size} bytes)", entryName, stream.Length);
-
-                                fileIndex++;
-                                progress?.Report(new OperationProgress
-                                {
-                                    FileName = entryName,
-                                    PercentComplete = -1,
-                                    FileIndex = fileIndex,
-                                    FileTotal = allEntries.Count
-                                });
-                            }
-                            Log.Info("FileOperations.CreateZip(multi): added {Count} entries total", fileIndex);
-
-                            if (!SaveZipWithProgress(archive, zipPath, zipTotal, progress, token))
-                            {
-                                Log.Warn("FileOperations.CreateZip(multi): cannot create zip file {Path}", zipPath);
-                                return Fail($"Cannot write the ZIP file \"{zipPath}\". Check that the destination is writable and has enough free space.");
-                            }
-                        }
-                        finally
-                        {
-                            foreach (var s in openStreams) s.Dispose();
+                            Log.Warn("FileOperations.CreateZip(multi): source not found {Source}", sourcePath);
                         }
                     }
 
-                    Log.Info("FileOperations.CreateZip(multi): done — {Zip} ({Size} bytes) in {Ms}ms", zipPath, GetFileSizePInvoke(zipPath), (DateTime.UtcNow - started).TotalMilliseconds);
+                    Log.Info("FileOperations.CreateZip(multi): {Count} files to compress", entries.Count);
+                    var result = WriteZipStreaming(entries, zipPath, progress, token);
+                    if (result != OperationResult.Success)
+                    {
+                        CleanupFailedZip(zipPath);
+                        return result;
+                    }
+
+                    Log.Info("FileOperations.CreateZip(multi): done — {Zip} ({Size} bytes) in {Ms:0}ms",
+                        zipPath, GetFileSizePInvoke(zipPath), (DateTime.UtcNow - started).TotalMilliseconds);
                     return OperationResult.Success;
                 }
                 catch (OperationCanceledException)

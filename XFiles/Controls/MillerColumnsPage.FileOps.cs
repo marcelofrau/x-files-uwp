@@ -2276,6 +2276,30 @@ namespace XFiles.Controls
             }
         }
 
+        private static readonly HashSet<string> ReservedWindowsNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
+
+        private static string ValidateEntryName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return "Name cannot be empty or whitespace.";
+            if (name == "." || name == "..")
+                return "Name cannot be '.' or '..'.";
+            if (name.EndsWith(" ", StringComparison.Ordinal) || name.EndsWith(".", StringComparison.Ordinal))
+                return "Name cannot end with a space or period.";
+            var invalidChars = new char[] { '\\', '/', ':', '*', '?', '"', '<', '>', '|' };
+            if (name.IndexOfAny(invalidChars) >= 0 || name.Any(c => c < 0x20))
+                return "Name contains invalid characters (\\ / : * ? \" < > |).";
+            var nameNoExt = Path.GetFileNameWithoutExtension(name);
+            if (ReservedWindowsNames.Contains(nameNoExt))
+                return $"\"{name}\" is a reserved system name.";
+            return null;
+        }
+
         private async Task HandleRenameAsync(FileEntry entry)
         {
             Log.Info("HandleRenameAsync: {File}", entry.FullPath);
@@ -2288,25 +2312,11 @@ namespace XFiles.Controls
                 return;
             }
 
-            var invalidChars = new char[] { '\\', '/', ':', '*', '?', '"', '<', '>', '|' };
-            if (newName.IndexOfAny(invalidChars) >= 0)
+            string nameError = ValidateEntryName(newName);
+            if (nameError != null)
             {
-                Log.Warn("HandleRenameAsync: invalid characters in name");
-                CurrentStatus.Text = "Invalid characters in name";
-                return;
-            }
-
-            var reservedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
-                "CON", "PRN", "AUX", "NUL",
-                "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
-            };
-            var nameNoExt = Path.GetFileNameWithoutExtension(newName);
-            if (reservedNames.Contains(nameNoExt))
-            {
-                Log.Warn("HandleRenameAsync: reserved name");
-                CurrentStatus.Text = "Reserved name";
+                Log.Warn("HandleRenameAsync: invalid name '{Name}' — {Error}", newName, nameError);
+                _ = AlertDialogControl.ShowAsync($"Invalid name \"{newName}\"\n\n{nameError}", AlertType.Error);
                 return;
             }
 
@@ -3250,6 +3260,14 @@ namespace XFiles.Controls
                 return;
             }
 
+            string folderNameError = ValidateEntryName(folderName);
+            if (folderNameError != null)
+            {
+                Log.Warn("HandleCreateFolderAsync: invalid folder name '{Name}' — {Error}", folderName, folderNameError);
+                _ = AlertDialogControl.ShowAsync($"Invalid folder name \"{folderName}\"\n\n{folderNameError}", AlertType.Error);
+                return;
+            }
+
             if (_navigator.Current?.IsPortal == true)
             {
                 await HandlePortalCreateFolderAsync(entry, folderName);
@@ -3272,6 +3290,12 @@ namespace XFiles.Controls
             }
 
             var fullPath = System.IO.Path.Combine(targetDir, folderName);
+            if (FileOperations.CheckPathType(fullPath) != null)
+            {
+                Log.Warn("HandleCreateFolderAsync: target already exists {Path}", fullPath);
+                _ = AlertDialogControl.ShowAsync($"An item named \"{folderName}\" already exists in this folder.", AlertType.Error);
+                return;
+            }
             var result = await FileOperations.CreateFolderAsync(fullPath);
             if (result == FileOperations.OperationResult.Success)
             {
@@ -3310,19 +3334,18 @@ namespace XFiles.Controls
         private async Task HandleNetworkCreateFolderAsync(string folderName)
         {
             var current = _navigator.Current;
-            if (string.IsNullOrEmpty(current?.NetworkShareName))
+            if (current?.NetworkShareName == null)
             {
                 _ = AlertDialogControl.ShowAsync("Open a shared folder before creating one.", AlertType.Info);
                 return;
             }
             Log.Info("HandleNetworkCreateFolderAsync: '{Name}' in {Share}/{Path}",
-                folderName, current?.NetworkShareName, current?.NetworkPath);
+                folderName, current.NetworkShareName, current.NetworkPath);
             try
             {
                 var config = await _navigator.GetNetworkConfigAsync(current.NetworkLocationId);
                 if (config == null) return;
-                string basePath = (current.NetworkPath ?? "").TrimEnd('\\');
-                string newPath = string.IsNullOrEmpty(basePath) ? folderName : basePath + "\\" + folderName;
+                string newPath = ColumnNavigator.CombineNetworkPath(current.NetworkPath ?? "", folderName, config.Protocol);
                 await _navigator.BrowserFor(config.Protocol).CreateDirectoryAsync(config,
                     current.NetworkShareName, newPath, CancellationToken.None);
                 Log.Info("HandleNetworkCreateFolderAsync: success — refreshing and selecting '{Name}'", folderName);

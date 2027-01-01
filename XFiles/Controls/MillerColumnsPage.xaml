@@ -1508,19 +1508,20 @@
                 </StackPanel>
             </StackPanel>
 
-            <!-- OSD overlay for audio (left — play/pause/next/prev) -->
+            <!-- OSD overlay for audio (left — play/pause/next/prev/volume) -->
             <Border x:Name="FsAudioOsdBorder" Grid.Row="0" Grid.RowSpan="3"
                     HorizontalAlignment="Left" VerticalAlignment="Top"
-                    Margin="24,28,0,0"
-                    Background="#991A1D23" CornerRadius="8" Padding="20,14"
-                    Visibility="Collapsed">
-                <StackPanel Orientation="Horizontal">
-                    <Image x:Name="FsAudioOsdIcon" Width="32" Height="32"
+                    Margin="28,28,0,0"
+                    Background="#D914171E" BorderBrush="#33FFFFFF" BorderThickness="1"
+                    CornerRadius="8" Padding="16,10"
+                    Opacity="0" Visibility="Collapsed">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Image x:Name="FsAudioOsdIcon" Width="24" Height="24"
                            Margin="0,0,10,0" VerticalAlignment="Center"
                            Visibility="Collapsed" />
                     <TextBlock x:Name="FsAudioOsdText"
                                FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                               FontSize="32" Margin="0,6,0,0"
+                               FontSize="22" Margin="0,3,0,0" VerticalAlignment="Center"
                                Foreground="{StaticResource XFilesAccentBrush}" />
                 </StackPanel>
             </Border>
@@ -1528,35 +1529,40 @@
             <!-- Track info OSD (right — title/artist/album on skip/prev) -->
             <Border x:Name="FsTrackInfoBorder" Grid.Row="0" Grid.RowSpan="3"
                     HorizontalAlignment="Right" VerticalAlignment="Top"
-                    Margin="0,28,24,0"
-                    Background="#991A1D23" CornerRadius="8" Padding="20,14"
-                    Visibility="Collapsed" MaxWidth="420">
+                    Margin="0,28,28,0"
+                    Background="#D914171E" BorderBrush="#33FFFFFF" BorderThickness="1"
+                    CornerRadius="8" Padding="16,12"
+                    Opacity="0" Visibility="Collapsed" MaxWidth="420">
                 <StackPanel>
                     <TextBlock x:Name="FsTrackInfoTitle"
                                FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                               FontSize="18" Foreground="{StaticResource XFilesForegroundBrush}"
+                               FontSize="17" Foreground="{StaticResource XFilesForegroundBrush}"
                                TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
-                               MaxWidth="400" />
+                               MaxWidth="388" />
                     <TextBlock x:Name="FsTrackInfoArtist"
                                FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                               FontSize="14" Foreground="{StaticResource XFilesTextMutedBrush}"
+                               FontSize="13" Foreground="{StaticResource XFilesTextMutedBrush}"
                                TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
-                               MaxWidth="400" Margin="0,4,0,0" />
+                               MaxWidth="388" Margin="0,3,0,0" />
                     <TextBlock x:Name="FsTrackInfoAlbum"
                                FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
                                FontSize="12" Foreground="{StaticResource XFilesTextDimBrush}"
                                TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
-                               MaxWidth="400" Margin="0,2,0,0" />
+                               MaxWidth="388" Margin="0,2,0,0" />
                 </StackPanel>
             </Border>
 
             <!-- Visualizer mode indicator -->
-            <TextBlock x:Name="FsModeText" Grid.Row="0" Grid.RowSpan="3"
-                       HorizontalAlignment="Center" VerticalAlignment="Center"
-                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                       FontSize="28" Foreground="#CC93C43C"
-                       TextAlignment="Center"
-                       Visibility="Collapsed" />
+            <Border x:Name="FsModeBorder" Grid.Row="0" Grid.RowSpan="3"
+                    HorizontalAlignment="Center" VerticalAlignment="Center"
+                    Background="#CC14171E" BorderBrush="#4493C43C" BorderThickness="1"
+                    CornerRadius="10" Padding="22,10"
+                    Opacity="0" Visibility="Collapsed" IsHitTestVisible="False">
+                <TextBlock x:Name="FsModeText"
+                           FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                           FontSize="24" Foreground="{StaticResource XFilesAccentBrush}"
+                           TextAlignment="Center" />
+            </Border>
 
             <!-- Visualizer picker overlay (hold View/Select to open) -->
             <Grid x:Name="FsVisualizerPicker" Grid.Row="0" Grid.RowSpan="3"
@@ -1704,19 +1710,20 @@
                           Stretch="Uniform"
                           HorizontalAlignment="Stretch"
                           VerticalAlignment="Stretch" />
-            <!-- Centered OSD overlay -->
+            <!-- Top-left OSD overlay for video -->
             <Border x:Name="FsOsdBorder" Grid.Row="0"
                     HorizontalAlignment="Left" VerticalAlignment="Top"
-                    Margin="24,28,0,0"
-                    Background="#991A1D23" CornerRadius="8" Padding="20,14"
-                    Visibility="Collapsed">
-                <StackPanel Orientation="Horizontal">
-                    <Image x:Name="FsOsdIcon" Width="32" Height="32"
+                    Margin="28,28,0,0"
+                    Background="#D914171E" BorderBrush="#33FFFFFF" BorderThickness="1"
+                    CornerRadius="8" Padding="16,10"
+                    Opacity="0" Visibility="Collapsed">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Image x:Name="FsOsdIcon" Width="24" Height="24"
                            Margin="0,0,10,0" VerticalAlignment="Center"
                            Visibility="Collapsed" />
                     <TextBlock x:Name="FsOsdText"
                                FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                               FontSize="32" Margin="0,6,0,0"
+                               FontSize="22" Margin="0,3,0,0" VerticalAlignment="Center"
                                Foreground="{StaticResource XFilesAccentBrush}" />
                 </StackPanel>
             </Border>

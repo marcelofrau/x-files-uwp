@@ -131,6 +131,9 @@ namespace XFiles.Controls
         public MediaPlaybackItem CurrentPlaybackItem => _currentPlaybackItem;
         internal MediaPlaybackItem OpenedVideoItem => _videoOpened && !_videoHandedOff ? _currentPlaybackItem : null;
         internal string CurrentNetworkVideoPath => _currentNetworkPath;
+        internal bool IsVideoOpened => _videoOpened;
+        internal bool IsLoadingPlayback => _isLoadingPlayback;
+        internal string DiagnosticTimeText => TimeText?.Text ?? "";
         public List<SubtitleTrack> CurrentSubtitleTracks => _currentSubtitleTracks;
         public List<AudioTrackInfo> CurrentAudioTracks => _currentAudioTracks;
         public int CurrentSubtitleTrackIndex => _currentSubtitleIndex;
@@ -769,17 +772,11 @@ namespace XFiles.Controls
             SetLoadingState(false);
             _ownedAudioGen = -1;
             ResetProgressUi();
-            if (_isPlaying)
-            {
-                if (_isAudioMode)
-                    AudioLevelService.Instance.Pause();
-                else
-                    Player.Pause();
-                _isPlaying = false;
-                _progressTimer.Stop();
-                UpdatePlayPauseIcon();
-                PlayerStateChanged?.Invoke(this, EventArgs.Empty);
-            }
+            if (_isPlaying && _isAudioMode)
+                AudioLevelService.Instance.Pause();
+            _isPlaying = false;
+            _progressTimer.Stop();
+            UpdatePlayPauseIcon();
             if (_isAudioMode)
             {
                 AudioLevelService.Instance.MediaOpened -= OnAudioMediaOpened;
@@ -797,12 +794,19 @@ namespace XFiles.Controls
             else if (!_videoHandedOff)
             {
                 ReleaseVideoSource();
+                DisposeCurrentRemoteStream();
+                _currentSourceUri = null;
+                _currentNetworkShare = null;
+                _currentNetworkPath = null;
+                _pendingSeekPosition = TimeSpan.Zero;
+                _pendingAutoPlay = false;
             }
             _desiredPlaying = false;
             _metadataCts?.Cancel();
             _metadataCts = null;
             _currentFilePath = null;
             _currentMetadataKey = null;
+            PlayerStateChanged?.Invoke(this, EventArgs.Empty);
         }
 
         private void ReleaseVideoSource()
@@ -1493,9 +1497,10 @@ namespace XFiles.Controls
 
         private async void OnMediaPlayerOpened(Windows.Media.Playback.MediaPlayer sender, object args)
         {
+            var item = sender.Source as MediaPlaybackItem;
             await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
-                if (_videoHandedOff) return;
+                if (!IsCurrentVideoSource(sender, item)) return;
                 var session = Session;
                 if (session == null) return;
                 _videoOpened = true;
@@ -1593,17 +1598,23 @@ namespace XFiles.Controls
 
         private async void OnMediaPlayerFailed(Windows.Media.Playback.MediaPlayer sender, Windows.Media.Playback.MediaPlayerFailedEventArgs args)
         {
+            var item = sender.Source as MediaPlaybackItem;
             var error = args.Error;
             var hresult = args.ExtendedErrorCode;
             await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
+                if (!IsCurrentVideoSource(sender, item)) return;
                 Log.Warn("Media preview failed: {Error} {HResult}", error.ToString(), hresult);
-                _isPlaying = false;
-                _progressTimer.Stop();
-                UpdatePlayPauseIcon();
-                SetLoadingState(false);
+                StopPlayer();
+                TimeText.Text = error == MediaPlayerError.DecodingError
+                    ? "This video could not be decoded."
+                    : "Video playback failed.";
             });
         }
+
+        private bool IsCurrentVideoSource(MediaPlayer player, MediaPlaybackItem item) =>
+            !_videoHandedOff && !_isAudioMode && ReferenceEquals(player, _sharedVideoPlayer) &&
+            item != null && ReferenceEquals(item, _currentPlaybackItem);
 
         private void OnProgressTimerTick(object sender, object e)
         {

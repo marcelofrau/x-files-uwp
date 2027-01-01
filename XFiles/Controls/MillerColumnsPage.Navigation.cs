@@ -703,9 +703,9 @@ namespace XFiles.Controls
                 Log.Warn("OnConfirm: no local path for video {Name}", selected.Name);
                 return;
             }
+            if (!ReferenceEquals(CurrentList.SelectedItem, selected)) return;
             Log.Verb("OnConfirm: video file — toggling play/pause");
-            _mediaLoadTimer.Stop();
-            _pendingMediaPath = null;
+            ClaimInlineAudioPreview(selected.Name, Path.GetExtension(path).TrimStart('.').ToUpperInvariant());
             if (_isMediaPlayerActive)
             {
                 MediaPreview.TogglePlayPause();
@@ -831,6 +831,19 @@ namespace XFiles.Controls
                 return;
             }
 
+            bool isAudio = FilePreviewService.IsAudioFile(ext);
+            if (!isAudio && IsFtpProtocol(selected.NetworkProtocol))
+            {
+                Log.Info("OpenRemoteFile: FTP video not supported '{Name}' proto={Proto}", name, selected.NetworkProtocol);
+                _ = AlertDialogControl.ShowAsync(
+                    "FTP video playback is not supported.\n\n" +
+                    "X-Files can't stream video over FTP because the protocol requires " +
+                    "re-opening a data connection for every seek, which makes playback impractical.\n\n" +
+                    "To watch this video, copy it to a local folder first (Y → Copy, navigate to local folder, Y → Paste).",
+                    AlertType.Info);
+                return;
+            }
+
             // A prepared preview may already have a source identity but no input node yet.
             if (IsInFlightRemoteMedia(share, path))
             {
@@ -845,13 +858,14 @@ namespace XFiles.Controls
             if (_isMediaPlayerActive || alreadyLoaded)
             {
                 Log.Info("OpenRemoteFile: toggling play/pause on loaded remote media '{Name}'", name);
+                if (PreviewMediaPanel.Visibility != Visibility.Visible)
+                    ClaimInlineAudioPreview(name, ext.TrimStart('.').ToUpperInvariant());
                 MediaPreview.TogglePlayPause();
                 UpdateMediaPlayerFocusUI();
                 return;
             }
 
-            bool isAudio = FilePreviewService.IsAudioFile(ext);
-            if (isAudio) ClaimInlineAudioPreview(name, ext.TrimStart('.').ToUpperInvariant());
+            ClaimInlineAudioPreview(name, ext.TrimStart('.').ToUpperInvariant());
             int previewGen = _previewUiGen;
 
             System.IO.Stream remoteStream = await _navigator.OpenNetworkStreamAsync(
@@ -861,7 +875,7 @@ namespace XFiles.Controls
                 _ = AlertDialogControl.ShowAsync("Could not open the remote file.", AlertType.Error);
                 return;
             }
-            if (isAudio && (previewGen != _previewUiGen || !ReferenceEquals(CurrentList.SelectedItem, selected)))
+            if (previewGen != _previewUiGen || !ReferenceEquals(CurrentList.SelectedItem, selected))
             {
                 remoteStream.Dispose();
                 return;
@@ -897,17 +911,6 @@ namespace XFiles.Controls
             else
             {
                 // A on remote video → inline preview player (same as local).
-                if (IsFtpProtocol(selected.NetworkProtocol))
-                {
-                    Log.Info("OpenRemoteFile: FTP video not supported '{Name}' proto={Proto}", name, selected.NetworkProtocol);
-                    _ = AlertDialogControl.ShowAsync(
-                        "FTP video playback is not supported.\n\n" +
-                        "X-Files can't stream video over FTP because the protocol requires " +
-                        "re-opening a data connection for every seek, which makes playback impractical.\n\n" +
-                        "To watch this video, copy it to a local folder first (Y → Copy, navigate to local folder, Y → Paste).",
-                        AlertType.Info);
-                    return;
-                }
                 Log.Info("OpenRemoteFile: loading remote video inline '{Name}'", name);
                 _previewNetworkLocationId = current.NetworkLocationId;
                 _previewNetworkShare = share;

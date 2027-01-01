@@ -689,7 +689,7 @@ namespace XFiles.Controls
             ++_fsVideoGen;
             _fullscreenProgressTimer.Stop();
             _fsHideTimer.Stop();
-            _fsOsdHideTimer.Stop();
+            ResetVideoFsOsds();
 
             // Pause the shared player and hand it straight back to embedded preview
             // at the exact paused frame (zero re-load, zero re-seek).
@@ -816,7 +816,7 @@ namespace XFiles.Controls
 
             _fullscreenProgressTimer.Stop();
             _fsHideTimer.Stop();
-            _fsOsdHideTimer.Stop();
+            ResetVideoFsOsds();
 
             _fsOwnedVideoRemoteStream = null;
             _activeFsVideoPlayer = null;
@@ -1046,31 +1046,44 @@ namespace XFiles.Controls
                 ShowFsControls();
         }
 
+        private Storyboard _fsControlsStoryboard;
+
         private void ShowFsControls()
         {
-            var sb = new Storyboard();
-            var dur = new Duration(TimeSpan.FromMilliseconds(250));
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            if (FSControlsBar.Opacity < 0.99 || FSLegendText.Opacity < 0.99)
+            {
+                double barOp = FSControlsBar.Opacity;
+                double legOp = FSLegendText.Opacity;
+                _fsControlsStoryboard?.Stop();
+                FSControlsBar.Opacity = barOp;
+                FSLegendText.Opacity = legOp;
 
-            var animBar = new DoubleAnimation { To = 1.0, Duration = dur, EasingFunction = ease };
-            Storyboard.SetTarget(animBar, FSControlsBar);
-            Storyboard.SetTargetProperty(animBar, "Opacity");
-            sb.Children.Add(animBar);
+                var sb = new Storyboard();
+                var dur = new Duration(TimeSpan.FromMilliseconds(220));
+                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
 
-            var animLeg = new DoubleAnimation { To = 1.0, Duration = dur, EasingFunction = ease };
-            Storyboard.SetTarget(animLeg, FSLegendText);
-            Storyboard.SetTargetProperty(animLeg, "Opacity");
-            sb.Children.Add(animLeg);
+                var animBar = new DoubleAnimation { From = barOp, To = 1.0, Duration = dur, EasingFunction = ease };
+                Storyboard.SetTarget(animBar, FSControlsBar);
+                Storyboard.SetTargetProperty(animBar, "Opacity");
+                sb.Children.Add(animBar);
 
-            sb.Begin();
+                var animLeg = new DoubleAnimation { From = legOp, To = 1.0, Duration = dur, EasingFunction = ease };
+                Storyboard.SetTarget(animLeg, FSLegendText);
+                Storyboard.SetTargetProperty(animLeg, "Opacity");
+                sb.Children.Add(animLeg);
+
+                _fsControlsStoryboard = sb;
+                sb.Begin();
+            }
             _fsHideTimer.Stop();
             _fsHideTimer.Start();
         }
 
         private void HideFsControls()
         {
+            _fsControlsStoryboard?.Stop();
             var sb = new Storyboard();
-            var dur = new Duration(TimeSpan.FromMilliseconds(400));
+            var dur = new Duration(TimeSpan.FromMilliseconds(350));
             var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
 
             var animBar = new DoubleAnimation { To = 0.0, Duration = dur, EasingFunction = ease };
@@ -1083,10 +1096,13 @@ namespace XFiles.Controls
             Storyboard.SetTargetProperty(animLeg, "Opacity");
             sb.Children.Add(animLeg);
 
+            _fsControlsStoryboard = sb;
             sb.Begin();
         }
 
         private int _fsOsdGen;
+        private Storyboard _fsOsdStoryboard;
+        private bool _fsOsdVisible;
 
         private void ShowFsOsd(string text, string iconSource = null, double hideDelayMs = 1500)
         {
@@ -1101,15 +1117,38 @@ namespace XFiles.Controls
             {
                 FsOsdIcon.Visibility = Visibility.Collapsed;
             }
-            FsOsdBorder.Visibility = Visibility.Visible;
-            UiTransitions.OsdPop(FsOsdBorder);
-            var fadeIn = new Storyboard();
-            var dur = new Duration(TimeSpan.FromMilliseconds(150));
-            var anim = new DoubleAnimation { To = 1.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
-            Storyboard.SetTarget(anim, FsOsdBorder);
-            Storyboard.SetTargetProperty(anim, "Opacity");
-            fadeIn.Children.Add(anim);
-            fadeIn.Begin();
+
+            if (!_fsOsdVisible)
+            {
+                _fsOsdVisible = true;
+                _fsOsdStoryboard?.Stop();
+                FsOsdBorder.Visibility = Visibility.Visible;
+                FsOsdBorder.Opacity = 0;
+                UiTransitions.OsdPop(FsOsdBorder);
+                var fadeIn = new Storyboard();
+                var dur = new Duration(TimeSpan.FromMilliseconds(140));
+                var anim = new DoubleAnimation { From = 0.0, To = 1.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+                Storyboard.SetTarget(anim, FsOsdBorder);
+                Storyboard.SetTargetProperty(anim, "Opacity");
+                fadeIn.Children.Add(anim);
+                _fsOsdStoryboard = fadeIn;
+                fadeIn.Begin();
+            }
+            else if (FsOsdBorder.Opacity < 0.99)
+            {
+                // Was mid fade-out — smoothly return to full opacity without blinking.
+                double currentOpacity = FsOsdBorder.Opacity;
+                _fsOsdStoryboard?.Stop();
+                FsOsdBorder.Opacity = currentOpacity;
+                var fadeIn = new Storyboard();
+                var anim = new DoubleAnimation { From = currentOpacity, To = 1.0, Duration = new Duration(TimeSpan.FromMilliseconds(100)) };
+                Storyboard.SetTarget(anim, FsOsdBorder);
+                Storyboard.SetTargetProperty(anim, "Opacity");
+                fadeIn.Children.Add(anim);
+                _fsOsdStoryboard = fadeIn;
+                fadeIn.Begin();
+            }
+
             _fsOsdHideTimer.Stop();
             _fsOsdHideTimer.Interval = TimeSpan.FromMilliseconds(hideDelayMs);
             _fsOsdHideTimer.Tick -= OnFsOsdHideTick;
@@ -1120,14 +1159,37 @@ namespace XFiles.Controls
         private void HideFsOsd()
         {
             int gen = _fsOsdGen;
+            double currentOpacity = FsOsdBorder.Opacity;
+            _fsOsdStoryboard?.Stop();
+            FsOsdBorder.Opacity = currentOpacity;
             var fadeOut = new Storyboard();
-            var dur = new Duration(TimeSpan.FromMilliseconds(300));
-            var anim = new DoubleAnimation { To = 0.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            var dur = new Duration(TimeSpan.FromMilliseconds(260));
+            var anim = new DoubleAnimation { From = currentOpacity, To = 0.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
             Storyboard.SetTarget(anim, FsOsdBorder);
             Storyboard.SetTargetProperty(anim, "Opacity");
             fadeOut.Children.Add(anim);
-            fadeOut.Completed += (s, e) => { if (_fsOsdGen == gen) FsOsdBorder.Visibility = Visibility.Collapsed; };
+            fadeOut.Completed += (s, e) =>
+            {
+                if (_fsOsdGen == gen)
+                {
+                    _fsOsdVisible = false;
+                    FsOsdBorder.Opacity = 0;
+                    FsOsdBorder.Visibility = Visibility.Collapsed;
+                }
+            };
+            _fsOsdStoryboard = fadeOut;
             fadeOut.Begin();
+        }
+
+        private void ResetVideoFsOsds()
+        {
+            _fsOsdGen++;
+            _fsOsdVisible = false;
+            _fsOsdHideTimer.Stop();
+            _fsOsdStoryboard?.Stop();
+            _fsControlsStoryboard?.Stop();
+            FsOsdBorder.Opacity = 0;
+            FsOsdBorder.Visibility = Visibility.Collapsed;
         }
 
         private void OnFsOsdHideTick(object sender, object e)
@@ -1136,10 +1198,14 @@ namespace XFiles.Controls
             HideFsOsd();
         }
 
+        private int _fsAudioOsdGen;
+        private Storyboard _fsAudioOsdStoryboard;
+        private bool _fsAudioOsdVisible;
         private DispatcherTimer _fsAudioOsdHideTimer = new DispatcherTimer();
 
         private void ShowAudioOsd(string text, string iconSource = null, double hideDelayMs = 1500)
         {
+            _fsAudioOsdGen++;
             FsAudioOsdText.Text = text;
             if (iconSource != null)
             {
@@ -1150,15 +1216,37 @@ namespace XFiles.Controls
             {
                 FsAudioOsdIcon.Visibility = Visibility.Collapsed;
             }
-            FsAudioOsdBorder.Visibility = Visibility.Visible;
-            UiTransitions.OsdPop(FsAudioOsdBorder);
-            var fadeIn = new Storyboard();
-            var dur = new Duration(TimeSpan.FromMilliseconds(150));
-            var anim = new DoubleAnimation { To = 1.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
-            Storyboard.SetTarget(anim, FsAudioOsdBorder);
-            Storyboard.SetTargetProperty(anim, "Opacity");
-            fadeIn.Children.Add(anim);
-            fadeIn.Begin();
+
+            if (!_fsAudioOsdVisible)
+            {
+                _fsAudioOsdVisible = true;
+                _fsAudioOsdStoryboard?.Stop();
+                FsAudioOsdBorder.Visibility = Visibility.Visible;
+                FsAudioOsdBorder.Opacity = 0;
+                UiTransitions.OsdPop(FsAudioOsdBorder);
+                var fadeIn = new Storyboard();
+                var dur = new Duration(TimeSpan.FromMilliseconds(140));
+                var anim = new DoubleAnimation { From = 0.0, To = 1.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+                Storyboard.SetTarget(anim, FsAudioOsdBorder);
+                Storyboard.SetTargetProperty(anim, "Opacity");
+                fadeIn.Children.Add(anim);
+                _fsAudioOsdStoryboard = fadeIn;
+                fadeIn.Begin();
+            }
+            else if (FsAudioOsdBorder.Opacity < 0.99)
+            {
+                double currentOpacity = FsAudioOsdBorder.Opacity;
+                _fsAudioOsdStoryboard?.Stop();
+                FsAudioOsdBorder.Opacity = currentOpacity;
+                var fadeIn = new Storyboard();
+                var anim = new DoubleAnimation { From = currentOpacity, To = 1.0, Duration = new Duration(TimeSpan.FromMilliseconds(100)) };
+                Storyboard.SetTarget(anim, FsAudioOsdBorder);
+                Storyboard.SetTargetProperty(anim, "Opacity");
+                fadeIn.Children.Add(anim);
+                _fsAudioOsdStoryboard = fadeIn;
+                fadeIn.Begin();
+            }
+
             _fsAudioOsdHideTimer.Stop();
             _fsAudioOsdHideTimer.Interval = TimeSpan.FromMilliseconds(hideDelayMs);
             _fsAudioOsdHideTimer.Tick -= OnFsAudioOsdHideTick;
@@ -1168,13 +1256,26 @@ namespace XFiles.Controls
 
         private void HideAudioOsd()
         {
+            int gen = _fsAudioOsdGen;
+            double currentOpacity = FsAudioOsdBorder.Opacity;
+            _fsAudioOsdStoryboard?.Stop();
+            FsAudioOsdBorder.Opacity = currentOpacity;
             var fadeOut = new Storyboard();
-            var dur = new Duration(TimeSpan.FromMilliseconds(300));
-            var anim = new DoubleAnimation { To = 0.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            var dur = new Duration(TimeSpan.FromMilliseconds(260));
+            var anim = new DoubleAnimation { From = currentOpacity, To = 0.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
             Storyboard.SetTarget(anim, FsAudioOsdBorder);
             Storyboard.SetTargetProperty(anim, "Opacity");
             fadeOut.Children.Add(anim);
-            fadeOut.Completed += (s, e) => FsAudioOsdBorder.Visibility = Visibility.Collapsed;
+            fadeOut.Completed += (s, e) =>
+            {
+                if (_fsAudioOsdGen == gen)
+                {
+                    _fsAudioOsdVisible = false;
+                    FsAudioOsdBorder.Opacity = 0;
+                    FsAudioOsdBorder.Visibility = Visibility.Collapsed;
+                }
+            };
+            _fsAudioOsdStoryboard = fadeOut;
             fadeOut.Begin();
         }
 
@@ -1184,6 +1285,8 @@ namespace XFiles.Controls
             HideAudioOsd();
         }
 
+        private int _fsTrackInfoGen;
+        private Storyboard _fsTrackInfoStoryboard;
         private DispatcherTimer _fsTrackInfoHideTimer = new DispatcherTimer();
 
         private void ShowTrackInfoOsd(string title, string artist, string album, double hideDelayMs = 3000)
@@ -1198,14 +1301,17 @@ namespace XFiles.Controls
             if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(artist))
                 return;
 
+            _fsTrackInfoGen++;
+            _fsTrackInfoStoryboard?.Stop();
             FsTrackInfoBorder.Visibility = Visibility.Visible;
             UiTransitions.OsdPop(FsTrackInfoBorder);
             var fadeIn = new Storyboard();
-            var dur = new Duration(TimeSpan.FromMilliseconds(200));
+            var dur = new Duration(TimeSpan.FromMilliseconds(180));
             var anim = new DoubleAnimation { To = 1.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
             Storyboard.SetTarget(anim, FsTrackInfoBorder);
             Storyboard.SetTargetProperty(anim, "Opacity");
             fadeIn.Children.Add(anim);
+            _fsTrackInfoStoryboard = fadeIn;
             fadeIn.Begin();
 
             _fsTrackInfoHideTimer.Stop();
@@ -1217,14 +1323,39 @@ namespace XFiles.Controls
 
         private void HideTrackInfoOsd()
         {
+            int gen = _fsTrackInfoGen;
+            _fsTrackInfoStoryboard?.Stop();
             var fadeOut = new Storyboard();
-            var dur = new Duration(TimeSpan.FromMilliseconds(400));
+            var dur = new Duration(TimeSpan.FromMilliseconds(320));
             var anim = new DoubleAnimation { To = 0.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
             Storyboard.SetTarget(anim, FsTrackInfoBorder);
             Storyboard.SetTargetProperty(anim, "Opacity");
             fadeOut.Children.Add(anim);
-            fadeOut.Completed += (s, e) => FsTrackInfoBorder.Visibility = Visibility.Collapsed;
+            fadeOut.Completed += (s, e) => { if (_fsTrackInfoGen == gen) FsTrackInfoBorder.Visibility = Visibility.Collapsed; };
+            _fsTrackInfoStoryboard = fadeOut;
             fadeOut.Begin();
+        }
+
+        private void ResetAudioFsOsds()
+        {
+            _fsAudioOsdGen++;
+            _fsAudioOsdVisible = false;
+            _fsAudioOsdHideTimer.Stop();
+            _fsAudioOsdStoryboard?.Stop();
+            FsAudioOsdBorder.Opacity = 0;
+            FsAudioOsdBorder.Visibility = Visibility.Collapsed;
+
+            _fsTrackInfoGen++;
+            _fsTrackInfoHideTimer.Stop();
+            _fsTrackInfoStoryboard?.Stop();
+            FsTrackInfoBorder.Opacity = 0;
+            FsTrackInfoBorder.Visibility = Visibility.Collapsed;
+
+            _fsModeOsdGen++;
+            _fsModeOsdTimer?.Stop();
+            _fsModeOsdStoryboard?.Stop();
+            FsModeBorder.Opacity = 0;
+            FsModeBorder.Visibility = Visibility.Collapsed;
         }
 
         private void OnFsTrackInfoHideTick(object sender, object e)
@@ -1508,11 +1639,24 @@ namespace XFiles.Controls
             ShowModeOsd(selected.Label);
         }
 
+        private int _fsModeOsdGen;
+        private Storyboard _fsModeOsdStoryboard;
+
         private void ShowModeOsd(string label)
         {
+            _fsModeOsdGen++;
+            _fsModeOsdStoryboard?.Stop();
             FsModeText.Text = label;
-            FsModeText.Visibility = Visibility.Visible;
-            FsModeText.Opacity = 1.0;
+            FsModeBorder.Visibility = Visibility.Visible;
+            UiTransitions.OsdPop(FsModeBorder);
+
+            var fadeIn = new Storyboard();
+            var animIn = new DoubleAnimation { To = 1.0, Duration = new Duration(TimeSpan.FromMilliseconds(150)), EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+            Storyboard.SetTarget(animIn, FsModeBorder);
+            Storyboard.SetTargetProperty(animIn, "Opacity");
+            fadeIn.Children.Add(animIn);
+            _fsModeOsdStoryboard = fadeIn;
+            fadeIn.Begin();
 
             if (_fsModeOsdTimer == null)
             {
@@ -1520,13 +1664,16 @@ namespace XFiles.Controls
                 _fsModeOsdTimer.Tick += (s, e) =>
                 {
                     _fsModeOsdTimer.Stop();
+                    int gen = _fsModeOsdGen;
+                    _fsModeOsdStoryboard?.Stop();
                     var fade = new Storyboard();
-                    var dur = new Duration(TimeSpan.FromMilliseconds(300));
+                    var dur = new Duration(TimeSpan.FromMilliseconds(280));
                     var anim = new DoubleAnimation { To = 0.0, Duration = dur, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
-                    Storyboard.SetTarget(anim, FsModeText);
+                    Storyboard.SetTarget(anim, FsModeBorder);
                     Storyboard.SetTargetProperty(anim, "Opacity");
                     fade.Children.Add(anim);
-                    fade.Completed += (s2, e2) => FsModeText.Visibility = Visibility.Collapsed;
+                    fade.Completed += (s2, e2) => { if (_fsModeOsdGen == gen) FsModeBorder.Visibility = Visibility.Collapsed; };
+                    _fsModeOsdStoryboard = fade;
                     fade.Begin();
                 };
             }
@@ -1675,7 +1822,7 @@ namespace XFiles.Controls
         {
             _fullscreenProgressTimer.Stop();
             _fsHideTimer.Stop();
-            _fsOsdHideTimer.Stop();
+            ResetVideoFsOsds();
             _mediaLoadTimer.Stop();
             ImageFullScreen?.Close();
             MediaPreview?.StopPlayer();
@@ -2190,8 +2337,7 @@ namespace XFiles.Controls
             FsVisualizerCanvas.Deactivate();
             FsVisualizerCanvas.DetachService();
             FsVisualizerCanvas.Visibility = Visibility.Collapsed;
-            _fsTrackInfoHideTimer.Stop();
-            FsTrackInfoBorder.Visibility = Visibility.Collapsed;
+            ResetAudioFsOsds();
             _isAudioFullscreen = false;
             _audioFullscreenPath = null;
             _fsChiptuneSource = null;
@@ -2262,8 +2408,7 @@ namespace XFiles.Controls
             FsVisualizerCanvas.Deactivate();
             FsVisualizerCanvas.DetachService();
             FsVisualizerCanvas.Visibility = Visibility.Collapsed;
-            _fsTrackInfoHideTimer.Stop();
-            FsTrackInfoBorder.Visibility = Visibility.Collapsed;
+            ResetAudioFsOsds();
             _isAudioFullscreen = false;
             _audioFullscreenPath = null;
             _fsIsNetwork = false;
