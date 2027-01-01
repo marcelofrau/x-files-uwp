@@ -91,21 +91,48 @@ namespace XFiles.Tests
         }
 
         [TestMethod]
-        public void TryParseTitle_Genesis_BigEndianPairs()
+        public void TryParseTitle_Genesis_ExtractsDomesticAsciiTitle()
         {
             byte[] data = new byte[0x150];
-            const string gameName = "SONIC";
-            for (int i = 0; i < gameName.Length; i++)
-            {
-                data[0x120 + i * 2] = 0x00;        // high byte
-                data[0x120 + i * 2 + 1] = (byte)gameName[i]; // low byte = ASCII
-            }
+            WriteAscii(data, 0x120, "SONIC THE HEDGEHOG");
 
             bool ok = RomHeaderParser.TryParseTitle(data, ".gen", out string title, out string system);
 
             Assert.IsTrue(ok);
             Assert.AreEqual("Genesis/Mega Drive", system);
-            Assert.AreEqual("SONIC", title);
+            Assert.AreEqual("SONIC THE HEDGEHOG", title);
+        }
+
+        [TestMethod]
+        public void TryParseTitle_SnesSmcWithCopierHeader_AndNullExt_Handled()
+        {
+            Assert.IsTrue(RomHeaderParser.IsRomFile(".smc"));
+            Assert.IsFalse(RomHeaderParser.TryParseTitle(new byte[32], null, out _, out _));
+
+            // 512-byte copier header + LoROM at 0x7FC0 => 0x81C0
+            byte[] data = new byte[0x8200];
+            WriteAscii(data, 0x81C0, "CHRONO TRIGGER");
+
+            bool ok = RomHeaderParser.TryParseTitle(data, ".smc", out string title, out string system);
+
+            Assert.IsTrue(ok);
+            Assert.AreEqual("SNES", system);
+            Assert.AreEqual("CHRONO TRIGGER", title);
+        }
+
+        [TestMethod]
+        public void TryParseTitle_NullTerminatedTitle_StopsAtFirstNull()
+        {
+            byte[] data = new byte[0xAC];
+            WriteAscii(data, 0xA0, "METROID");
+            data[0xA0 + 7] = 0x00;
+            WriteAscii(data, 0xA0 + 8, "JUNK");
+
+            bool ok = RomHeaderParser.TryParseTitle(data, ".gba", out string title, out string system);
+
+            Assert.IsTrue(ok);
+            Assert.AreEqual("GBA", system);
+            Assert.AreEqual("METROID", title);
         }
 
         [TestMethod]

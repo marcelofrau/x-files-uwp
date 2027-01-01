@@ -133,5 +133,45 @@ namespace XFiles.Tests
             byte[] bytes = { 0x80, 0x61 };
             Assert.IsFalse(EncodingDetector.IsValidUtf8(bytes));
         }
+
+        [TestMethod]
+        public void IsValidUtf8_ThreeByteE0AndE1AndFourByteEmojis_ReturnTrue()
+        {
+            // U+0905 Devanagari 'अ' (E0 A4 85), U+10D0 Georgian 'ა' (E1 83 90), U+1F600 '😀' (F0 9F 98 80)
+            byte[] devanagari = Encoding.UTF8.GetBytes("\u0905");
+            byte[] georgian = Encoding.UTF8.GetBytes("\u10D0");
+            byte[] emoji = Encoding.UTF8.GetBytes("Hello 😀🚀");
+
+            Assert.IsTrue(EncodingDetector.IsValidUtf8(devanagari), "0xE0 lead byte must be accepted");
+            Assert.IsTrue(EncodingDetector.IsValidUtf8(georgian), "0xE1 lead byte must be accepted");
+            Assert.IsTrue(EncodingDetector.IsValidUtf8(emoji), "0xF0 4-byte emoji must be accepted");
+        }
+
+        [TestMethod]
+        public void IsValidUtf8_RejectsSurrogatesOverlong3And4ByteAndAboveMaxUnicode()
+        {
+            // Overlong 3-byte (< U+0800)
+            Assert.IsFalse(EncodingDetector.IsValidUtf8(new byte[] { 0xE0, 0x9F, 0xBF }));
+            // UTF-16 surrogates (U+D800 = ED A0 80, U+DFFF = ED BF BF)
+            Assert.IsFalse(EncodingDetector.IsValidUtf8(new byte[] { 0xED, 0xA0, 0x80 }));
+            Assert.IsFalse(EncodingDetector.IsValidUtf8(new byte[] { 0xED, 0xBF, 0xBF }));
+            // Overlong 4-byte (< U+10000)
+            Assert.IsFalse(EncodingDetector.IsValidUtf8(new byte[] { 0xF0, 0x8F, 0xBF, 0xBF }));
+            // Above U+10FFFF
+            Assert.IsFalse(EncodingDetector.IsValidUtf8(new byte[] { 0xF4, 0x90, 0x80, 0x80 }));
+            Assert.IsFalse(EncodingDetector.IsValidUtf8(new byte[] { 0xF5, 0x80, 0x80, 0x80 }));
+        }
+
+        [TestMethod]
+        public void Detect_HasBomOutParam_FalseForBomlessUtf16Le()
+        {
+            byte[] bytes = { 0x48, 0x00, 0x69, 0x00 }; // "Hi" UTF-16 LE without BOM
+
+            EncodingDetector.Detect(bytes, out var encoding, out var name, out bool hasBom);
+
+            Assert.AreEqual("UTF-16 LE", name);
+            Assert.IsFalse(hasBom);
+            Assert.AreEqual("Hi", encoding.GetString(bytes));
+        }
     }
 }

@@ -43,7 +43,7 @@ namespace XFiles.Navigation
 
             _timer = new DispatcherTimer
             {
-                Interval = TimeSpan.FromMilliseconds(33)
+                Interval = TimeSpan.FromMilliseconds(16)
             };
             _timer.Tick += OnTick;
             _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
@@ -61,6 +61,12 @@ namespace XFiles.Navigation
         public void Start()
         {
             Log.Info("GamepadInputService.Start() — starting background poll thread (8ms)");
+            if (_pollThread != null && _pollThread.IsAlive)
+            {
+                _pollRunning = false;
+                try { _pollThread.Join(100); } catch { }
+            }
+            ResetInputState();
             _timer.Start();
             _pollRunning = true;
             _pollThread = new Thread(PollLoop)
@@ -76,16 +82,48 @@ namespace XFiles.Navigation
             Log.Info("GamepadInputService.Stop()");
             _pollRunning = false;
             _timer.Stop();
+            if (_pollThread != null && _pollThread.IsAlive)
+            {
+                try { _pollThread.Join(100); } catch { }
+            }
+            _pollThread = null;
+            ResetInputState();
+        }
+
+        private void ResetInputState()
+        {
+            _prevButtons = GamepadButtons.None;
+            _prevReading = default;
+            _pollButtons = GamepadButtons.None;
+            _dpadHeld = GamepadButtons.None;
+            _dpadRepeatCooldown = 0;
+            _yHeld = false;
+            _yHeldMs = 0;
+            _yLongPressHandled = false;
+            _viewHeld = false;
+            _viewHeldMs = 0;
+            _viewLongPressHandled = false;
+            _viewCtxFullscreen = false;
+            _shoulderSeekCooldown = 0;
+            _stickAccumX = 0;
+            _stickAccumY = 0;
+            _lastDpadTickMs = _sw.ElapsedMilliseconds;
         }
 
         /// <summary>
-        /// High-frequency reader on a background thread. Detects button-state edges
-        /// and enqueues an immediate UI dispatch, bypassing the DispatcherTimer's
-        /// ~50ms floor on Xbox. The timer remains the periodic processor (repeats,
-        /// sticks, holds) — this only cuts the edge-detection latency.
+        /// High-frequency reader on a background thread (125Hz). Detects button-state
+        /// edges immediately AND wakes the UI thread at ~60Hz while D-pad/shoulders/sticks
+        /// are actively held, bypassing the Xbox Dev Mode ~50ms DispatcherTimer floor.
         /// </summary>
         private void PollLoop()
         {
+            const GamepadButtons HeldRepeatMask =
+                GamepadButtons.DPadUp | GamepadButtons.DPadDown |
+                GamepadButtons.DPadLeft | GamepadButtons.DPadRight |
+                GamepadButtons.LeftShoulder | GamepadButtons.RightShoulder |
+                GamepadButtons.Y | GamepadButtons.View;
+
+            int activeTicks = 0;
             while (_pollRunning)
             {
                 try
@@ -97,7 +135,33 @@ namespace XFiles.Navigation
                         if (reading.Buttons != _pollButtons)
                         {
                             _pollButtons = reading.Buttons;
+                            activeTicks = 0;
                             RequestDispatch();
+                        }
+                        else
+                        {
+                            bool heldActive = (reading.Buttons & HeldRepeatMask) != 0
+                                || Math.Abs(reading.LeftThumbstickX) > StickDeadzone
+                                || Math.Abs(reading.LeftThumbstickY) > StickDeadzone
+                                || Math.Abs(reading.RightThumbstickX) > 0.15
+                                || Math.Abs(reading.RightThumbstickY) > 0.15
+                                || reading.LeftTrigger > 0.1
+                                || reading.RightTrigger > 0.1;
+
+                            if (heldActive)
+                            {
+                                activeTicks++;
+                                // Dispatch every 2nd 8ms tick (~16ms / 60Hz) for crisp repeats & stick response
+                                if (activeTicks >= 2)
+                                {
+                                    activeTicks = 0;
+                                    RequestDispatch();
+                                }
+                            }
+                            else
+                            {
+                                activeTicks = 0;
+                            }
                         }
                     }
                 }
@@ -115,7 +179,7 @@ namespace XFiles.Navigation
 #if INPUT_LATENCY_DEBUG
             long enqueueMs = _sw.ElapsedMilliseconds;
 #endif
-            if (!_dispatcherQueue.TryEnqueue(() =>
+            if (!_dispatcherQueue.TryEnqueue(DispatcherQueuePriority.High, () =>
                 {
                     _dispatchPending = 0;
 #if INPUT_LATENCY_DEBUG
@@ -137,13 +201,13 @@ namespace XFiles.Navigation
         private void OnGamepadAdded(object sender, Gamepad e)
         {
             Log.Info("Gamepad.GamepadAdded event fired");
-            RefreshGamepad();
+            _dispatcherQueue.TryEnqueue(RefreshGamepad);
         }
 
         private void OnGamepadRemoved(object sender, Gamepad e)
         {
             Log.Info("Gamepad.GamepadRemoved event fired");
-            RefreshGamepad();
+            _dispatcherQueue.TryEnqueue(RefreshGamepad);
         }
 
         private void RefreshGamepad()
@@ -154,12 +218,12 @@ namespace XFiles.Navigation
             if (gamepads.Count > 0)
             {
                 _gamepad = gamepads[0];
-                _prevButtons = GamepadButtons.None;
-                _prevReading = default;
+                ResetInputState();
             }
             else
             {
                 _gamepad = null;
+                ResetInputState();
             }
 
             if (wasConnected != (_gamepad != null))
@@ -265,11 +329,14 @@ namespace XFiles.Navigation
             }
 #endif
 
+            float sfxGain = nav.IsMediaFullscreen ? 0.45f : 1.0f;
+
             if ((dpadJustPressed & GamepadButtons.DPadUp) != 0)
             {
 #if GAMEPAD_INPUT_DEBUG
                 Log.Info("INPUT: DPad Up initial press");
 #endif
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Tick, sfxGain);
                 nav.OnDPadUp(isRepeat: false);
                 _dpadRepeatCooldown = DpadInitialDelay;
                 _dpadNavigatedThisTick = true;
@@ -279,6 +346,7 @@ namespace XFiles.Navigation
 #if GAMEPAD_INPUT_DEBUG
                 Log.Info("INPUT: DPad Down initial press");
 #endif
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Tick, sfxGain);
                 nav.OnDPadDown(isRepeat: false);
                 _dpadRepeatCooldown = DpadInitialDelay;
                 _dpadNavigatedThisTick = true;
@@ -288,6 +356,7 @@ namespace XFiles.Navigation
 #if GAMEPAD_INPUT_DEBUG
                 Log.Verb("DPAD: initial press Left");
 #endif
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Tick, sfxGain);
                 nav.OnDPadLeft();
                 _dpadRepeatCooldown = DpadInitialDelay;
                 _dpadNavigatedThisTick = true;
@@ -297,6 +366,7 @@ namespace XFiles.Navigation
 #if GAMEPAD_INPUT_DEBUG
                 Log.Verb("DPAD: initial press Right");
 #endif
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Tick, sfxGain);
                 nav.OnDPadRight();
                 _dpadRepeatCooldown = DpadInitialDelay;
                 _dpadNavigatedThisTick = true;
@@ -306,6 +376,7 @@ namespace XFiles.Navigation
             if (_dpadRepeatCooldown > 0) _dpadRepeatCooldown -= elapsedMs;
             if (_dpadRepeatCooldown <= 0 && dpadNow != 0 && !_dpadNavigatedThisTick)
             {
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Tick, sfxGain * 0.72f);
                 if ((dpadNow & GamepadButtons.DPadUp) != 0)
                 {
 #if GAMEPAD_POLL_DEBUG
@@ -355,6 +426,7 @@ namespace XFiles.Navigation
 #if GAMEPAD_INPUT_DEBUG
                 Log.Info("INPUT: A (Confirm)");
 #endif
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Confirm, sfxGain);
                 nav.OnConfirm();
             }
             if ((justPressed & GamepadButtons.B) != 0)
@@ -362,6 +434,7 @@ namespace XFiles.Navigation
 #if GAMEPAD_INPUT_DEBUG
                 Log.Info("INPUT: B (Back)");
 #endif
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Back, sfxGain);
                 nav.OnBack();
             }
 
@@ -390,11 +463,12 @@ namespace XFiles.Navigation
             }
             if ((justReleased & GamepadButtons.Y) != 0)
             {
-                if (_yHeld && !_yLongPressHandled)
+                    if (_yHeld && !_yLongPressHandled)
                 {
 #if GAMEPAD_INPUT_DEBUG
                     Log.Verb("Button: Y short press (Context)");
 #endif
+                    Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Switch, sfxGain);
                     nav.OnContextMenu();
                 }
                 _yHeld = false;
@@ -408,17 +482,19 @@ namespace XFiles.Navigation
 #if GAMEPAD_INPUT_DEBUG
                 Log.Info("INPUT-DBG: X pressed (Refresh dispatch)");
 #endif
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Switch, sfxGain);
                 nav.OnRefresh();
             }
 
             // Start — settings
             if ((justPressed & GamepadButtons.Menu) != 0)
             {
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Switch, sfxGain);
                 nav.OnSettings();
             }
 
-            // View/Select — long-press detection (500ms)
-            const double ViewLongPressMs = 500;
+            // View/Select — long-press detection (240ms — snappy picker open, quick tap still cycles)
+            const double ViewLongPressMs = 240;
             if ((justPressed & GamepadButtons.View) != 0)
             {
 #if GAMEPAD_INPUT_DEBUG
@@ -438,7 +514,10 @@ namespace XFiles.Navigation
                     Log.Info("Button: View long-press triggered");
 #endif
                     if (_viewCtxFullscreen)
+                    {
+                        Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Switch, sfxGain);
                         nav.OnSelectVisualizerMenu();
+                    }
                     _viewLongPressHandled = true;
                 }
             }
@@ -449,6 +528,7 @@ namespace XFiles.Navigation
 #if GAMEPAD_INPUT_DEBUG
                     Log.Info("Button: View short press");
 #endif
+                    Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Switch, sfxGain);
                     if (_viewCtxFullscreen)
                         nav.OnSelectVisualizer();
                     else
@@ -463,15 +543,17 @@ namespace XFiles.Navigation
             // LB, RB — one navigation step on press; continuous seek while held
             if ((justPressed & GamepadButtons.LeftShoulder) != 0)
             {
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Switch, sfxGain);
                 nav.OnSeekBack();
                 _shoulderSeekCooldown = 60;
             }
             if ((justPressed & GamepadButtons.RightShoulder) != 0)
             {
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Switch, sfxGain);
                 nav.OnSeekForward();
                 _shoulderSeekCooldown = 60;
             }
-            if (_shoulderSeekCooldown > 0) _shoulderSeekCooldown -= 33;
+            if (_shoulderSeekCooldown > 0) _shoulderSeekCooldown -= elapsedMs;
             if (_shoulderSeekCooldown <= 0)
             {
                 if ((pressed & GamepadButtons.LeftShoulder) != 0)
@@ -490,16 +572,18 @@ namespace XFiles.Navigation
             nav.OnTriggerHeld((float)reading.LeftTrigger, (float)reading.RightTrigger);
             if (reading.LeftTrigger > 0.5 && _prevReading.LeftTrigger <= 0.5)
             {
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Tick, sfxGain);
                 nav.OnPageUp();
             }
             if (reading.RightTrigger > 0.5 && _prevReading.RightTrigger <= 0.5)
             {
+                Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Tick, sfxGain);
                 nav.OnPageDown();
             }
 
             // Left thumbstick → D-pad or image pan
             nav.OnLeftStickMove((float)reading.LeftThumbstickX, (float)reading.LeftThumbstickY);
-            HandleLeftStick(reading.LeftThumbstickX, reading.LeftThumbstickY, nav);
+            HandleLeftStick(reading.LeftThumbstickX, reading.LeftThumbstickY, nav, elapsedMs);
 
             // Right thumbstick → scroll preview or image pan
             nav.OnRightStickMove((float)reading.RightThumbstickX, (float)reading.RightThumbstickY);
@@ -526,18 +610,19 @@ namespace XFiles.Navigation
         private bool _dpadNavigatedThisTick;
         private long _lastDpadTickMs;
         private long _lastProbeWarnMs;
-        private const double DpadInitialDelay = 350;
-        private const double DpadRepeatInterval = 90;
+        private const double DpadInitialDelay = 250;
+        private const double DpadRepeatInterval = 68;
         private const double StickDeadzone = 0.18;
         private const double StickMinSpeed = 6.0;   // items/sec at deadzone edge
         private const double StickMaxSpeed = 28.0;   // items/sec at full deflection
 
-        private void HandleLeftStick(double x, double y, INavigable nav)
+        private void HandleLeftStick(double x, double y, INavigable nav, double elapsedMs)
         {
             if (nav.IsMediaFullscreen) return;
             if (nav.IsMediaPlayerActive) return;
             if (_dpadNavigatedThisTick) return;
 
+            double dtSec = Math.Min(elapsedMs, 100.0) / 1000.0;
             double magY = Math.Abs(y);
             double magX = Math.Abs(x);
 
@@ -548,11 +633,12 @@ namespace XFiles.Navigation
                 deflection = Math.Min(1.0, deflection);
                 double speed = StickMinSpeed + deflection * (StickMaxSpeed - StickMinSpeed);
 
-                _stickAccumY += speed / 30.0; // 30 ticks/sec (33ms)
+                _stickAccumY += speed * dtSec;
                 int steps = Math.Min((int)_stickAccumY, 5);
                 if (steps != 0)
                 {
                     _stickAccumY -= steps;
+                    Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Tick, 0.72f);
                     if (y > 0)
                     {
                         for (int i = 0; i < steps; i++) nav.OnDPadUp();
@@ -574,11 +660,12 @@ namespace XFiles.Navigation
                 double deflection = (magX - StickDeadzone) / (1.0 - StickDeadzone);
                 double speed = StickMinSpeed + Math.Min(1.0, deflection) * (StickMaxSpeed - StickMinSpeed);
 
-                _stickAccumX += speed / 30.0;
+                _stickAccumX += speed * dtSec;
                 int steps = Math.Min((int)_stickAccumX, 5);
                 if (steps != 0)
                 {
                     _stickAccumX -= steps;
+                    Audio.UiSoundService.Instance.Play(Audio.UiSoundKind.Tick, 0.85f);
                     if (x < 0)
                     {
                         for (int i = 0; i < steps; i++) nav.OnDPadLeft();

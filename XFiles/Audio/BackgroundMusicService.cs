@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Windows.ApplicationModel.Core;
 using Windows.Media.Audio;
@@ -213,16 +214,24 @@ namespace XFiles.Audio
                     destName = "bgm" + ext.ToLowerInvariant();
                     string destPath = Path.Combine(_bgmFolder.Path, destName);
                     Log.Info("BackgroundMusic.SetTrack: copying '{Source}' → '{Dest}'", sourcePath, destPath);
-                    File.Copy(sourcePath, destPath, overwrite: true);
+                    await Task.Run(() =>
+                    {
+                        byte[] bytes = XFiles.FileSystem.NativeFs.ReadBytes(sourcePath, 0);
+                        if (bytes != null)
+                            XFiles.FileSystem.NativeFs.WriteBytesAtomic(destPath, bytes);
+                        else
+                            File.Copy(sourcePath, destPath, overwrite: true);
+                    });
                 }
                 else
                 {
-                    byte[] data = File.ReadAllBytes(sourcePath);
+                    byte[] data = await Task.Run(() =>
+                        XFiles.FileSystem.NativeFs.ReadBytes(sourcePath, 0) ?? File.ReadAllBytes(sourcePath));
                     Log.Info("BackgroundMusic.SetTrack: rendering chiptune '{Source}' to WAV", sourcePath);
                     string wavPath = await RetroAudioPlayer.RenderToWavAsync(sourcePath, data, ext, 0);
                     destName = "bgm.wav";
                     string destPath = Path.Combine(_bgmFolder.Path, destName);
-                    File.Copy(wavPath, destPath, overwrite: true);
+                    await Task.Run(() => File.Copy(wavPath, destPath, overwrite: true));
                 }
 
                 await CleanupStaleCopiesAsync(destName);
@@ -368,7 +377,22 @@ namespace XFiles.Audio
         /// resolved after the delay and re-resolved once if the rename lands
         /// between the resolve and the node open (TOCTOU fix for the BGM install).
         /// </summary>
+        private readonly SemaphoreSlim _playLock = new SemaphoreSlim(1, 1);
+
         private async Task PlayFileAsync(string path)
+        {
+            await _playLock.WaitAsync();
+            try
+            {
+                await PlayFileCoreAsync(path);
+            }
+            finally
+            {
+                _playLock.Release();
+            }
+        }
+
+        private async Task PlayFileCoreAsync(string path)
         {
             StopGraph();
             try
@@ -407,6 +431,7 @@ namespace XFiles.Audio
                     return;
                 }
 
+                AudioFileInputNode localFileNode = null;
                 bool nodeOk = false;
                 for (int attempt = 0; attempt < 2 && !nodeOk; attempt++)
                 {
@@ -419,7 +444,7 @@ namespace XFiles.Audio
                     StorageFile file = await StorageFile.GetFileFromPathAsync(actual);
                     var result = await localGraph.CreateFileInputNodeAsync(file);
                     nodeOk = result.Status == AudioFileNodeCreationStatus.Success;
-                    if (nodeOk) _fileNode = result.FileInputNode;
+                    if (nodeOk) localFileNode = result.FileInputNode;
                     else
                     {
                         Log.Warn("BackgroundMusic: file node attempt {Attempt} failed: {Status} ({Path})",
@@ -427,14 +452,19 @@ namespace XFiles.Audio
                         // Streaming render renamed .tmp -> path mid-open: re-resolve once.
                     }
                 }
-                if (!nodeOk)
+                if (!nodeOk || _isPaused || !_isEnabled)
                 {
-                    Log.Warn("BackgroundMusic: file node failed ({Path})", path);
+                    if (!nodeOk)
+                    {
+                        Log.Warn("BackgroundMusic: file node failed ({Path})", path);
+                        _isEnabled = false;
+                    }
+                    try { localFileNode?.Dispose(); } catch { }
                     localGraph.Dispose();
-                    _isEnabled = false;
                     return;
                 }
 
+                _fileNode = localFileNode;
                 _graph = localGraph;
                 _deviceOut = deviceResult.DeviceOutputNode;
                 _fileNode.LoopCount = 1;
@@ -465,12 +495,14 @@ namespace XFiles.Audio
             if (gen != _gapGeneration || !_isEnabled || _isPaused) return;
             try
             {
-                if (_fileNode != null)
+                var node = _fileNode;
+                var graph = _graph;
+                if (node != null && graph != null && ReferenceEquals(node, sender))
                 {
-                    _fileNode.Seek(TimeSpan.Zero);
-                    _fileNode.OutgoingGain = 0f;
-                    _fileNode.Start();
-                    _graph?.Start();
+                    node.Seek(TimeSpan.Zero);
+                    node.OutgoingGain = 0f;
+                    node.Start();
+                    graph.Start();
                     _graphRunning = true;
                     _ = FadeInAsync(_volume);
                 }

@@ -191,5 +191,38 @@ namespace XFiles.Tests
             Assert.AreEqual(src.Length, result.Length);
             Assert.IsTrue(src.SequenceEqual(result));
         }
+
+        [TestMethod]
+        public void Read_InvalidArguments_ThrowExpectedExceptions()
+        {
+            string path = WriteTemp(Pattern(32));
+            using (var s = Win32FileStream.OpenRead(path))
+            {
+                var buf = new byte[16];
+                Assert.ThrowsException<ArgumentNullException>(() => s.Read(null, 0, 4));
+                Assert.ThrowsException<ArgumentOutOfRangeException>(() => s.Read(buf, -1, 4));
+                Assert.ThrowsException<ArgumentOutOfRangeException>(() => s.Read(buf, 0, -1));
+                Assert.ThrowsException<ArgumentException>(() => s.Read(buf, 12, 8));
+                Assert.AreEqual(0, s.Read(buf, 0, 0));
+                Assert.AreEqual(0, s.Position);
+            }
+        }
+
+        [TestMethod]
+        public void OpenRead_OutError_PreservesWin32ErrorCode()
+        {
+            using (var missing = Win32FileStream.OpenRead(Path.Combine(_dir, "nope.bin"), out int err))
+            {
+                Assert.IsNull(missing);
+                Assert.AreNotEqual(0, err);
+            }
+
+            string path = WriteTemp(Pattern(8));
+            using (var ok = Win32FileStream.OpenRead(path, out int okErr))
+            {
+                Assert.IsNotNull(ok);
+                Assert.AreEqual(0, okErr);
+            }
+        }
     }
 }

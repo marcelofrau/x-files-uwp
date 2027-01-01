@@ -70,9 +70,17 @@ namespace XFiles.Navigation
 
         /// <summary>
         /// Raised when a portal drill-in is attempted while the portal is not connected.
-        /// MillerColumnsPage shows the setup dialog (exemption instructions + QR).
+        /// MillerColumnsPage starts automatic discovery (loopback + XB Homebrew Vault Relay)
+        /// and only shows the setup/QR dialog if neither is reachable.
         /// </summary>
         public event Action PortalSetupRequired;
+
+        /// <summary>
+        /// Optional one-time notice interceptor when entering User Folders root via an
+        /// already-connected Companion Relay. Return true to pause drill-in while the
+        /// notice dialog displays (it will resume via DrillIntoPortalRootAsync).
+        /// </summary>
+        public Func<bool> PortalRelayNoticeIntercept;
 
         /// <summary>
         /// Raised when the user confirms the "＋ Add location" action row.
@@ -395,48 +403,81 @@ namespace XFiles.Navigation
                 return;
             }
 
-            // Cancel any in-flight scan
-            _loadCts?.Cancel();
-            _loadCts?.Dispose();
-            _loadCts = new CancellationTokenSource();
-            var token = _loadCts.Token;
-
-            // Push current state to history (preserve full list for ClearSearch on DrillOut)
-            _history.Push(new ColumnState
+            // Fast path: if the Preview column ALREADY loaded this exact directory,
+            // promote it straight to Current in 0 ms (no disk re-scan, no spinner flash).
+            var prevCurrent = _current;
+            ColumnState nextColumn;
+            if (_preview != null && _preview.IsLoaded && !_preview.IsFilePreview &&
+                !string.IsNullOrEmpty(_preview.Path) &&
+                string.Equals(_preview.Path, path, StringComparison.OrdinalIgnoreCase))
             {
-                Path = _current.Path,
-                Label = _current.Label,
-                SelectedIndex = _current.SelectedIndex,
-                Entries = _current.Entries,
-                AllEntries = _current.AllEntries
-            });
+                Log.Dbg("DrillInAsync: promoting pre-scanned preview for {Path} ({Count} entries)", path, _preview.Entries.Count);
+                nextColumn = _preview;
+                nextColumn.Label = selected.Name;
+                nextColumn.SelectedIndex = 0;
+                nextColumn.ClearSearch();
+            }
+            else
+            {
+                // Cancel any in-flight scan
+                _loadCts?.Cancel();
+                _loadCts?.Dispose();
+                _loadCts = new CancellationTokenSource();
+                var token = _loadCts.Token;
 
-            // Current becomes the new directory
-            _current = new ColumnState { Path = path, Label = selected.Name };
-            _current.ClearSearch();
+                nextColumn = new ColumnState { Path = path, Label = selected.Name };
+                nextColumn.ClearSearch();
 
-            LoadingChanged?.Invoke(true);
+                LoadingChanged?.Invoke(true);
+                try
+                {
+                    await nextColumn.LoadAsync(path, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    Log.Info("DrillInAsync: scan cancelled for {Path}", path);
+                    return;
+                }
+                finally
+                {
+                    LoadingChanged?.Invoke(false);
+                }
+            }
+
+            _history.Push(CloneForHistory(prevCurrent));
+            _current = nextColumn;
+            _preview = null;
+
+            // Render the new column immediately (zero wait for gamelist/preview I/O).
+            ColumnsChanged?.Invoke();
+
+            // Enrich gamelist.xml and refresh preview asynchronously after the column slides in.
+            long gen = _previewGeneration;
+            _ = RefreshAfterNavigationAsync(path, gen, loadGamelist: true);
+        }
+
+        private async Task RefreshAfterNavigationAsync(string gamelistDir, long navGen, bool loadGamelist)
+        {
             try
             {
-                await _current.LoadAsync(path, token);
+                if (loadGamelist && !string.IsNullOrEmpty(gamelistDir))
+                {
+                    await LoadGamelistAsync(gamelistDir);
+                    if (_previewGeneration != navGen) return;
+                }
+
+                // UpdatePreviewAsync increments _previewGeneration itself to claim ownership;
+                // capture the expected post-increment generation so a newer navigation cancels this one.
+                long expectedGen = navGen + 1;
+                await UpdatePreviewAsync();
+                if (_previewGeneration != expectedGen) return;
+                if (_preview != null)
+                    PreviewChanged?.Invoke();
             }
-            catch (OperationCanceledException)
+            catch (Exception ex)
             {
-                Log.Info("DrillInAsync: scan cancelled for {Path}", path);
-                return;
+                Log.Warn("RefreshAfterNavigationAsync: {Error}", ex.Message);
             }
-            finally
-            {
-                LoadingChanged?.Invoke(false);
-            }
-
-            // Load gamelist.xml for this directory
-            await LoadGamelistAsync(path);
-
-            // Update preview: show first item of new current
-            await UpdatePreviewAsync();
-
-            ColumnsChanged?.Invoke();
         }
 
         /// <summary>
@@ -578,13 +619,7 @@ namespace XFiles.Navigation
             if (entries == null) return;
 
             // Push current state to history
-            _history.Push(new ColumnState
-            {
-                Path = _current.Path,
-                Label = _current.Label,
-                SelectedIndex = _current.SelectedIndex,
-                Entries = _current.Entries
-            });
+            _history.Push(CloneForHistory(_current));
 
             _current = new ColumnState
             {
@@ -616,13 +651,7 @@ namespace XFiles.Navigation
             Log.Info("ColumnNavigator: drilling into chiptune {Path}", chipEntry.FullPath);
 
             // Push current state to history
-            _history.Push(new ColumnState
-            {
-                Path = _current.Path,
-                Label = _current.Label,
-                SelectedIndex = _current.SelectedIndex,
-                Entries = _current.Entries
-            });
+            _history.Push(CloneForHistory(_current));
 
             byte[] data = null;
             if (!string.IsNullOrEmpty(chipEntry.ArchiveRootPath))
@@ -683,23 +712,12 @@ namespace XFiles.Navigation
             Log.Info("ColumnNavigator: drilling into archive subdirectory {Archive}|{Internal}",
                 dirEntry.ArchiveRootPath, dirEntry.ArchiveInternalPath);
 
-            // Push current state to history
-            _history.Push(new ColumnState
-            {
-                Path = _current.Path,
-                Label = _current.Label,
-                SelectedIndex = _current.SelectedIndex,
-                Entries = _current.Entries,
-                IsNetwork = _current.IsNetwork,
-                NetworkLocationId = _current.NetworkLocationId,
-                NetworkShareName = _current.NetworkShareName,
-                NetworkPath = _current.NetworkPath
-            });
-
-            // Load subdirectory contents from archive (password-aware: the archive
-            // handle is already cached, so this normally resolves without a prompt)
+            // Load subdirectory contents BEFORE pushing history so cancelled prompts
+            // never leave a phantom history entry behind.
             var entries = await ListArchiveEntriesAsync(dirEntry.ArchiveRootPath, dirEntry.ArchiveInternalPath);
             if (entries == null) return;
+
+            _history.Push(CloneForHistory(_current));
 
             _current = new ColumnState
             {
@@ -735,8 +753,14 @@ namespace XFiles.Navigation
         {
             if (!DevicePortalService.IsPortalConnected)
             {
-                Log.Warn("ColumnNavigator.Portal: drill-in while portal not connected — setup required");
+                Log.Warn("ColumnNavigator.Portal: drill-in while portal not connected — setup/discovery required");
                 PortalSetupRequired?.Invoke();
+                return;
+            }
+            if (selected.PortalKnownFolder == null && DevicePortalService.IsUsingRelay &&
+                PortalRelayNoticeIntercept != null && PortalRelayNoticeIntercept())
+            {
+                Log.Info("ColumnNavigator.Portal: pausing root drill-in for first-time Companion Relay notice");
                 return;
             }
             DevicePortalService.ResetAccessDenied();
@@ -763,78 +787,92 @@ namespace XFiles.Navigation
             _gamelistCache = null;
             _gamelistDirectory = null;
 
-            var newColumn = new ColumnState { Path = null, Label = selected.Name, IsPortal = true };
+            string targetKnownFolder = selected.PortalKnownFolder;
+            string targetPkg = selected.PortalPackageFullName;
+            string targetPortalPath = null;
+            if (targetKnownFolder != null && !(targetPkg == null && targetKnownFolder == "LocalAppData"))
+            {
+                targetPkg = targetPkg ?? "";
+                bool isParamRoot = selected.PortalPackageFullName == null || selected.PortalPath == null;
+                targetPortalPath = isParamRoot
+                    ? "\\"
+                    : PortalBrowser.CombinePortalPath(selected.PortalPath, selected.Name);
+            }
 
-            LoadingChanged?.Invoke(true);
-            _portalBusy = true;
-            try
+            // Fast path: promote already-loaded Portal preview without another HTTP/Relay round-trip.
+            ColumnState newColumn;
+            if (_preview != null && _preview.IsLoaded && !_preview.IsFilePreview && _preview.IsPortal &&
+                string.Equals(_preview.PortalKnownFolder, targetKnownFolder, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(_preview.PortalPackageFullName, targetPkg, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(_preview.PortalPath, targetPortalPath, StringComparison.OrdinalIgnoreCase))
             {
-                if (selected.PortalKnownFolder == null)
-                {
-                    await newColumn.LoadPortalKnownFoldersAsync(_portalBrowser);
-                }
-                else if (selected.PortalPackageFullName == null && selected.PortalKnownFolder == "LocalAppData")
-                {
-                    newColumn.PortalKnownFolder = "LocalAppData";
-                    await newColumn.LoadPortalPackagesAsync(_portalBrowser);
-                }
-                else
-                {
-                    newColumn.PortalKnownFolder = selected.PortalKnownFolder;
-                    newColumn.PortalPackageFullName = selected.PortalPackageFullName ?? "";
-                    // Known-folder and package entries are addressed by query params (no path);
-                    // everything deeper is addressed by portal path.
-                    bool isParamRoot = selected.PortalPackageFullName == null || selected.PortalPath == null;
-                    newColumn.PortalPath = isParamRoot
-                        ? "\\"
-                        : PortalBrowser.CombinePortalPath(selected.PortalPath, selected.Name);
-                    await newColumn.LoadPortalDirectoryAsync(_portalBrowser,
-                        newColumn.PortalKnownFolder, newColumn.PortalPackageFullName, newColumn.PortalPath);
-                }
+                Log.Dbg("ColumnNavigator.Portal: promoting pre-loaded preview for {Name} ({Count} entries)",
+                    selected.Name, _preview.Entries.Count);
+                newColumn = _preview;
+                newColumn.Label = selected.Name;
+                newColumn.SelectedIndex = 0;
             }
-            catch (Exception ex)
+            else
             {
-                // Some packages can't be browsed (no accessible LocalAppData, 404/timeout).
-                // Surface the failure in the preview instead of navigating into nothing.
-                Log.Warn("ColumnNavigator.Portal: failed to list {Name}: {Message}", selected.Name, ex.Message);
-                _preview = new ColumnState
+                newColumn = new ColumnState { Path = null, Label = selected.Name, IsPortal = true };
+
+                LoadingChanged?.Invoke(true);
+                _portalBusy = true;
+                try
                 {
-                    Path = null,
-                    Label = selected.Name,
-                    IsFilePreview = true,
-                    IsPortal = true,
-                    PreviewType = FilePreviewType.Error,
-                    PreviewFileType = "Portal entry",
-                    PreviewErrorMessage = "Could not list this entry — " + ex.Message
-                };
-                ColumnsChanged?.Invoke();
-                return;
-            }
-            finally
-            {
-                _portalBusy = false;
-                LoadingChanged?.Invoke(false);
+                    if (selected.PortalKnownFolder == null)
+                    {
+                        await newColumn.LoadPortalKnownFoldersAsync(_portalBrowser);
+                    }
+                    else if (selected.PortalPackageFullName == null && selected.PortalKnownFolder == "LocalAppData")
+                    {
+                        newColumn.PortalKnownFolder = "LocalAppData";
+                        await newColumn.LoadPortalPackagesAsync(_portalBrowser);
+                    }
+                    else
+                    {
+                        newColumn.PortalKnownFolder = targetKnownFolder;
+                        newColumn.PortalPackageFullName = targetPkg;
+                        newColumn.PortalPath = targetPortalPath;
+                        await newColumn.LoadPortalDirectoryAsync(_portalBrowser,
+                            newColumn.PortalKnownFolder, newColumn.PortalPackageFullName, newColumn.PortalPath);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // Some packages can't be browsed (no accessible LocalAppData, 404/timeout).
+                    // Surface the failure in the preview instead of navigating into nothing.
+                    Log.Warn("ColumnNavigator.Portal: failed to list {Name}: {Message}", selected.Name, ex.Message);
+                    _preview = new ColumnState
+                    {
+                        Path = null,
+                        Label = selected.Name,
+                        IsFilePreview = true,
+                        IsPortal = true,
+                        PreviewType = FilePreviewType.Error,
+                        PreviewFileType = "Portal entry",
+                        PreviewErrorMessage = "Could not list this entry — " + ex.Message
+                    };
+                    ColumnsChanged?.Invoke();
+                    return;
+                }
+                finally
+                {
+                    _portalBusy = false;
+                    LoadingChanged?.Invoke(false);
+                }
             }
 
             // Push the previous column only after the load succeeded, and preserve its
             // portal metadata so DrillOut restores a correctly-flagged portal column.
-            _history.Push(new ColumnState
-            {
-                Path = _current.Path,
-                Label = _current.Label,
-                SelectedIndex = _current.SelectedIndex,
-                Entries = _current.Entries,
-                IsPortal = _current.IsPortal,
-                PortalKnownFolder = _current.PortalKnownFolder,
-                PortalPackageFullName = _current.PortalPackageFullName,
-                PortalPath = _current.PortalPath
-            });
+            _history.Push(CloneForHistory(_current));
 
             newColumn.ClearSearch();
             _current = newColumn;
+            _preview = null;
 
-            await UpdatePreviewAsync();
             ColumnsChanged?.Invoke();
+            _ = RefreshAfterNavigationAsync(null, _previewGeneration, loadGamelist: false);
         }
 
         /// <summary>
@@ -947,6 +985,19 @@ namespace XFiles.Navigation
             // 3. Shares column → selected share root.
             if (_current.NetworkShareName == null && selected.NetworkShareName != null)
             {
+                if (_preview != null && _preview.IsLoaded && !_preview.IsFilePreview && _preview.IsNetwork &&
+                    _preview.NetworkLocationId == _current.NetworkLocationId &&
+                    string.Equals(_preview.NetworkShareName, selected.NetworkShareName, StringComparison.OrdinalIgnoreCase) &&
+                    string.IsNullOrEmpty(_preview.NetworkPath))
+                {
+                    Log.Dbg("ColumnNavigator.Network: promoting pre-loaded share preview '{Share}'", selected.NetworkShareName);
+                    var promoted = _preview;
+                    promoted.Label = selected.NetworkShareName;
+                    promoted.SelectedIndex = 0;
+                    await CommitNetworkColumnAsync(promoted);
+                    return;
+                }
+
                 var config = await GetNetworkConfigAsync(_current.NetworkLocationId);
                 if (config == null) return;
 
@@ -973,6 +1024,21 @@ namespace XFiles.Navigation
                 if (config == null) return;
 
                 string childPath = CombineNetworkPath(_current.NetworkPath, selected.Name, config.Protocol);
+
+                if (_preview != null && _preview.IsLoaded && !_preview.IsFilePreview && _preview.IsNetwork &&
+                    _preview.NetworkLocationId == _current.NetworkLocationId &&
+                    string.Equals(_preview.NetworkShareName, _current.NetworkShareName, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(_preview.NetworkPath ?? "", childPath ?? "", StringComparison.OrdinalIgnoreCase))
+                {
+                    Log.Dbg("ColumnNavigator.Network: promoting pre-loaded dir preview '{Path}' ({Count} entries)",
+                        childPath, _preview.Entries.Count);
+                    var promoted = _preview;
+                    promoted.Label = selected.Name;
+                    promoted.SelectedIndex = 0;
+                    await CommitNetworkColumnAsync(promoted);
+                    return;
+                }
+
                 var newColumn = new ColumnState
                 {
                     Path = null,
@@ -1040,21 +1106,10 @@ namespace XFiles.Navigation
                 ++_previewGeneration;
                 Log.Info("ColumnNavigator.Network: drilling into remote chiptune {Name}", chipEntry.Name);
 
-                // Push current state to history, keeping the network context so a
-                // later drill-out reloads the remote column instead of treating it
-                // as local (which crashes the archive path with a null FullPath).
-                _history.Push(new ColumnState
-                {
-                    Path = _current.Path,
-                    Label = _current.Label,
-                    SelectedIndex = _current.SelectedIndex,
-                    Entries = _current.Entries,
-                    AllEntries = _current.AllEntries,
-                    IsNetwork = _current.IsNetwork,
-                    NetworkLocationId = _current.NetworkLocationId,
-                    NetworkShareName = _current.NetworkShareName,
-                    NetworkPath = _current.NetworkPath
-                });
+                // Capture current column snapshot — only push onto _history once the
+                // drill-in actually commits, so cancellations/nav-away never leave a
+                // phantom entry on the history stack.
+                var prevColumnSnapshot = CloneForHistory(_current);
 
                 string tempPath = await CacheNetworkFileAsync(chipEntry);
                 if (tempPath == null)
@@ -1114,21 +1169,10 @@ namespace XFiles.Navigation
                 Log.Info("ColumnNavigator.Network: drilling into remote archive {Name}", archiveEntry.Name);
                 PreviewLoadingChanged?.Invoke(true);
 
-                // Push current state to history, keeping the network context so a
-                // later drill-out reloads the remote column instead of treating it
-                // as local (which crashes the archive path with a null FullPath).
-                _history.Push(new ColumnState
-                {
-                    Path = _current.Path,
-                    Label = _current.Label,
-                    SelectedIndex = _current.SelectedIndex,
-                    Entries = _current.Entries,
-                    AllEntries = _current.AllEntries,
-                    IsNetwork = _current.IsNetwork,
-                    NetworkLocationId = _current.NetworkLocationId,
-                    NetworkShareName = _current.NetworkShareName,
-                    NetworkPath = _current.NetworkPath
-                });
+                // Capture current column snapshot — only push onto _history once the
+                // drill-in actually commits, so cancellations/nav-away never leave a
+                // phantom entry on the history stack.
+                var prevColumnSnapshot = CloneForHistory(_current);
 
                 // Try to open the archive directly from the remote stream — ZIP's
                 // central directory is at the end of the file, so SharpCompress
@@ -1223,10 +1267,8 @@ namespace XFiles.Navigation
                 }
                 if (archivePasswordAbort)
                 {
-                    // Cancelled prompt or wrong password: restore the previous column
-                    // instead of downloading the archive to fail identically.
+                    // Cancelled prompt or wrong password: stay on current column.
                     Log.Info("ColumnNavigator.Network: archive drill-in aborted — password not supplied for '{Name}'", archiveEntry.Name);
-                    if (_history.Count > 0) _current = _history.Pop();
                     return;
                 }
 
@@ -1238,8 +1280,7 @@ namespace XFiles.Navigation
                         archiveEntry,
                         f => NetworkCacheProgressed?.Invoke(f),
                         () => gen != _previewGeneration);
-                    // User navigated away during the download — abandon the drill-in
-                    // entirely (don't restore/pop history, the user is elsewhere now).
+                    // User navigated away during the download — abandon the drill-in.
                     if (gen != _previewGeneration)
                     {
                         Log.Info("ColumnNavigator.Network: archive drill-in aborted — user moved while caching '{Name}'", archiveEntry.Name);
@@ -1247,7 +1288,6 @@ namespace XFiles.Navigation
                     }
                     if (tempPath == null)
                     {
-                        if (_history.Count > 0) _current = _history.Pop();
                         return;
                     }
                     // Fallback downloaded the whole file — the archive is cached under
@@ -1267,6 +1307,7 @@ namespace XFiles.Navigation
                 Log.Info("ColumnNavigator.Network: archive drill-in '{Name}' opened stream={UseStream} count={Count} key={Key}",
                     archiveEntry.Name, useStream, entries?.Count ?? -1, archiveKey);
 
+                _history.Push(prevColumnSnapshot);
                 _current = new ColumnState
                 {
                     Path = archiveKey,
@@ -1278,7 +1319,8 @@ namespace XFiles.Navigation
                     IsNetwork = true,
                     NetworkLocationId = archiveEntry.NetworkLocationId,
                     NetworkShareName = archiveEntry.NetworkShareName,
-                    NetworkPath = archiveEntry.NetworkPath
+                    NetworkPath = archiveEntry.NetworkPath,
+                    NetworkProtocol = archiveEntry.NetworkProtocol
                 };
                 _current.ClearSearch();
 
@@ -1521,25 +1563,16 @@ namespace XFiles.Navigation
         }
 
         /// <summary>Pushes the current column and makes the new one current.</summary>
-        private async Task CommitNetworkColumnAsync(ColumnState newColumn)
+        private Task CommitNetworkColumnAsync(ColumnState newColumn)
         {
-            _history.Push(new ColumnState
-            {
-                Path = _current.Path,
-                Label = _current.Label,
-                SelectedIndex = _current.SelectedIndex,
-                Entries = _current.Entries,
-                AllEntries = _current.AllEntries,
-                IsNetwork = _current.IsNetwork,
-                NetworkLocationId = _current.NetworkLocationId,
-                NetworkShareName = _current.NetworkShareName,
-                NetworkPath = _current.NetworkPath
-            });
+            _history.Push(CloneForHistory(_current));
 
             newColumn.ClearSearch();
             _current = newColumn;
-            await UpdatePreviewAsync();
+            _preview = null;
             ColumnsChanged?.Invoke();
+            _ = RefreshAfterNavigationAsync(null, _previewGeneration, loadGamelist: false);
+            return Task.CompletedTask;
         }
 
         /// <summary>Reloads the given network column (locations, shares, or directory) in place.</summary>
@@ -1634,6 +1667,7 @@ namespace XFiles.Navigation
                 return;
 
             ++_previewGeneration;
+            var leftColumn = _current;
             var previous = _history.Pop();
             _current = previous;
             _current.ClearSearch();
@@ -1688,19 +1722,29 @@ namespace XFiles.Navigation
                 await ReloadNetworkColumnAsync(_current);
             }
 
-            // Reload gamelist for the parent directory
-            if (_current.IsArchive)
-            {
-                // Inside archive: gamelist from parent directory still applies
-                // (don't clear _gamelistCache)
-            }
-            else if (!string.IsNullOrEmpty(_current.Path))
-            {
-                await LoadGamelistAsync(_current.Path);
-            }
+            // Fast path: when drilling out of a local directory, the column we just left
+            // IS ALREADY the preview of the folder selected in the parent — reuse it in 0 ms!
+            var selectedAfterPop = _current.GetSelectedEntry();
+            bool reuseLeftAsPreview =
+                leftColumn != null && leftColumn.IsLoaded && !leftColumn.IsFilePreview &&
+                !leftColumn.IsPortal && !leftColumn.IsNetwork && !leftColumn.IsFavorite && !leftColumn.IsArchive &&
+                selectedAfterPop != null && selectedAfterPop.IsDirectory &&
+                !string.IsNullOrEmpty(leftColumn.Path) &&
+                string.Equals(leftColumn.Path, selectedAfterPop.FullPath, StringComparison.OrdinalIgnoreCase);
 
-            await UpdatePreviewAsync();
+            _preview = reuseLeftAsPreview ? leftColumn : null;
             ColumnsChanged?.Invoke();
+
+            long gen = _previewGeneration;
+            bool needGamelist = !_current.IsArchive && !string.IsNullOrEmpty(_current.Path);
+            if (!reuseLeftAsPreview)
+            {
+                _ = RefreshAfterNavigationAsync(needGamelist ? _current.Path : null, gen, loadGamelist: needGamelist);
+            }
+            else if (needGamelist)
+            {
+                _ = LoadGamelistAsync(_current.Path);
+            }
         }
 
         /// <summary>
@@ -1933,6 +1977,7 @@ namespace XFiles.Navigation
             }
 
             var config = await NetworkServerManager.GetAsync((int)_current.NetworkLocationId);
+            if (_previewGeneration != gen) return;
             if (config == null)
             {
                 _preview = null;
@@ -2307,6 +2352,7 @@ namespace XFiles.Navigation
                     catch (Exception ex)
                     {
                         Log.Warn("ColumnNavigator.Portal: preview download failed for {Name}: {Message}", selected.Name, ex.Message);
+                        if (_previewGeneration != gen) return;
                         _preview.PreviewType = FilePreviewType.Error;
                         _preview.PreviewFileType = "Portal entry";
                         _preview.PreviewErrorMessage = "Portal download failed: " + ex.Message;
@@ -2405,11 +2451,15 @@ namespace XFiles.Navigation
             if (string.IsNullOrEmpty(directoryPath)) return;
 
             string gamelistPath = System.IO.Path.Combine(directoryPath, "gamelist.xml");
-            if (!DirectoryScanner.FileExists(gamelistPath)) return;
+            bool exists = await Task.Run(() => DirectoryScanner.FileExists(gamelistPath));
+            if (!exists) return;
 
             try
             {
-                _gamelistCache = await GamelistParser.ParseAsync(gamelistPath);
+                var parsed = await GamelistParser.ParseAsync(gamelistPath);
+                if (!string.Equals(_current?.Path, directoryPath, StringComparison.OrdinalIgnoreCase))
+                    return;
+                _gamelistCache = parsed;
                 _gamelistDirectory = directoryPath;
                 Log.Info("ColumnNavigator: loaded gamelist from {Path} ({Count} entries)",
                     gamelistPath, _gamelistCache.Count);
@@ -2472,10 +2522,37 @@ namespace XFiles.Navigation
             if (lower.Contains("neo geo")) return "Neo Geo";
             if (lower.Contains("switch") || lower.Contains("nsp") || lower.Contains("xci")) return "Switch";
             if (lower.Contains("32x") || lower.Contains("32-x")) return "Sega 32X";
-            if (lower.Contains("segacd") || lower.Contains("segA cd") || lower.Contains("mega cd")) return "Sega CD";
+            if (lower.Contains("segacd") || lower.Contains("sega cd") || lower.Contains("mega cd")) return "Sega CD";
             if (lower.Contains("wonderswan")) return "WonderSwan";
 
             return dirName;
+        }
+
+        private static ColumnState CloneForHistory(ColumnState s)
+        {
+            return new ColumnState
+            {
+                Path = s.Path,
+                Label = s.Label,
+                SelectedIndex = s.SelectedIndex,
+                Entries = s.Entries,
+                AllEntries = s.AllEntries,
+                IsArchive = s.IsArchive,
+                ArchiveRootPath = s.ArchiveRootPath,
+                ArchiveInternalPath = s.ArchiveInternalPath,
+                IsChiptune = s.IsChiptune,
+                IsFavorite = s.IsFavorite,
+                IsPortal = s.IsPortal,
+                PortalKnownFolder = s.PortalKnownFolder,
+                PortalPackageFullName = s.PortalPackageFullName,
+                PortalPath = s.PortalPath,
+                IsNetwork = s.IsNetwork,
+                NetworkLocationId = s.NetworkLocationId,
+                NetworkShareName = s.NetworkShareName,
+                NetworkPath = s.NetworkPath,
+                NetworkProtocol = s.NetworkProtocol,
+                IsLoaded = s.IsLoaded
+            };
         }
 
         /// <summary>
@@ -2733,6 +2810,7 @@ namespace XFiles.Navigation
         public string SearchQuery { get; set; }
         public bool IsSearchActive => !string.IsNullOrEmpty(SearchQuery);
         public bool IsFilePreview { get; set; }
+        public bool IsLoaded { get; set; }
         public bool IsArchive { get; set; }
         public bool IsChiptune { get; set; }
         public bool IsFavorite { get; set; }
@@ -2799,6 +2877,7 @@ namespace XFiles.Navigation
             // Ensure ".." is selected if available
             if (SelectedIndex == 0 && Entries.Count > 0 && Entries[0].Name == "..")
                 SelectedIndex = 0;
+            IsLoaded = true;
         }
 
         public async Task LoadArchiveDirectoryAsync(ArchiveBrowser archiveBrowser, string archivePath, string subPath)
@@ -2808,6 +2887,7 @@ namespace XFiles.Navigation
             Entries = new List<FileEntry>(_allEntries);
             if (SelectedIndex == 0 && Entries.Count > 0)
                 SelectedIndex = 0;
+            IsLoaded = true;
             await Task.CompletedTask;
         }
 
@@ -2850,6 +2930,7 @@ namespace XFiles.Navigation
             Entries = new List<FileEntry>(_allEntries);
             if (SelectedIndex == 0 && Entries.Count > 0)
                 SelectedIndex = 0;
+            IsLoaded = true;
         }
 
         /// <summary>Loads the Network locations column (saved locations + action rows).
@@ -2872,6 +2953,7 @@ namespace XFiles.Navigation
             Entries = new List<FileEntry>(_allEntries);
             if (SelectedIndex == 0 && Entries.Count > 0)
                 SelectedIndex = 0;
+            IsLoaded = true;
         }
 
         public async Task LoadNetworkSharesAsync(INetworkFileSystemProvider browser, NetworkServerConfig config,
@@ -2931,6 +3013,7 @@ namespace XFiles.Navigation
             Entries = new List<FileEntry>(_allEntries);
             if (SelectedIndex == 0 && Entries.Count > 0)
                 SelectedIndex = 0;
+            IsLoaded = true;
         }
 
         public void ApplySearch(string query)

@@ -100,6 +100,40 @@ namespace XFiles.FileSystem
         private static bool DeleteFileCompat(string path) => DeleteFileFromAppW(path) || DeleteFileW(path);
         private static bool RemoveDirectoryCompat(string path) => RemoveDirectoryFromAppW(path) || RemoveDirectoryW(path);
         private static bool CreateDirectoryCompat(string path) => CreateDirectoryFromAppW(path, IntPtr.Zero) || CreateDirectoryW(path, IntPtr.Zero);
+
+        /// <summary>
+        /// Ensures <paramref name="dirPath"/> and all missing ancestor directories exist.
+        /// Win32 CreateDirectory only creates a single level, so nested archive entries
+        /// without explicit parent directory entries require walking ancestors top-down.
+        /// </summary>
+        private static bool EnsureDirectoryTreeCompat(string dirPath)
+        {
+            if (string.IsNullOrWhiteSpace(dirPath)) return false;
+            if (CheckPathType(dirPath) == "directory") return true;
+
+            var toCreate = new Stack<string>();
+            string current = dirPath.TrimEnd('\\', '/');
+            while (!string.IsNullOrEmpty(current))
+            {
+                string type = CheckPathType(current);
+                if (type == "directory") break;
+                if (type == "file") return false;
+
+                toCreate.Push(current);
+                string parent = Path.GetDirectoryName(current);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+                    break;
+                current = parent.TrimEnd('\\', '/');
+            }
+
+            while (toCreate.Count > 0)
+            {
+                string next = toCreate.Pop();
+                if (!CreateDirectoryCompat(next) && CheckPathType(next) != "directory")
+                    return false;
+            }
+            return true;
+        }
         private static bool GetFileAttributesExCompat(string path, out WIN32_FILE_ATTRIBUTE_DATA attr)
             => GetFileAttributesExFromAppW(path, 0, out attr) || GetFileAttributesExW(path, 0, out attr);
         private static IntPtr FindFirstCompat(string pattern, out WIN32_FIND_DATA findData)
@@ -133,39 +167,54 @@ namespace XFiles.FileSystem
             public string cAlternateFileName;
         }
 
-        private static List<string> EnumerateFilesRecursive(string dir)
+        private static List<string> EnumerateFilesRecursive(string rootDir)
         {
             var files = new List<string>();
-            try
-            {
-                var findData = new WIN32_FIND_DATA();
-                IntPtr hFind = FindFirstCompat(dir + "\\*", out findData);
-                if (hFind == new IntPtr(-1)) return files;
+            var stack = new Stack<string>();
+            stack.Push(rootDir);
 
-                do
+            while (stack.Count > 0)
+            {
+                string dir = stack.Pop();
+                try
                 {
-                    if (findData.cFileName == "." || findData.cFileName == "..") continue;
-                    string fullPath = dir + "\\" + findData.cFileName;
-                    if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                    IntPtr hFind = FindFirstCompat(dir + "\\*", out WIN32_FIND_DATA findData);
+                    if (hFind == new IntPtr(-1)) continue;
+
+                    try
                     {
-                        files.AddRange(EnumerateFilesRecursive(fullPath));
+                        do
+                        {
+                            if (findData.cFileName == "." || findData.cFileName == "..") continue;
+                            string fullPath = dir + "\\" + findData.cFileName;
+                            bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                            bool isReparse = (findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                            if (isDir)
+                            {
+                                if (!isReparse)
+                                    stack.Push(fullPath);
+                            }
+                            else
+                            {
+                                files.Add(fullPath);
+                            }
+                        }
+                        while (FindNextFileW(hFind, out findData));
                     }
-                    else
+                    finally
                     {
-                        files.Add(fullPath);
+                        FindClose(hFind);
                     }
                 }
-                while (FindNextFileW(hFind, out findData));
-
-                FindClose(hFind);
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("EnumerateFilesRecursive: {Dir} error", ex, dir);
+                catch (Exception ex)
+                {
+                    Log.Warn("EnumerateFilesRecursive: {Dir} error", ex, dir);
+                }
             }
             return files;
         }
         private const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
+        private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
 
         public const uint FILE_ATTRIBUTE_READONLY = 0x1;
         public const uint FILE_ATTRIBUTE_HIDDEN = 0x2;
@@ -280,7 +329,8 @@ namespace XFiles.FileSystem
                             if (findData.cFileName == "." || findData.cFileName == "..") continue;
                             string fullPath = dir + "\\" + findData.cFileName;
                             if (!TrySetFileAttributes(fullPath, attributes)) continue;
-                            if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                            if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                                (findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
                                 pending.Push(fullPath);
                         }
                         while (FindNextFileW(hFind, out findData));
@@ -567,22 +617,20 @@ namespace XFiles.FileSystem
         {
             try
             {
-                using (var readStream = Win32FileStream.OpenRead(sourcePath))
+                using (var readStream = Win32FileStream.OpenRead(sourcePath, out int readErr))
                 {
                     if (readStream == null)
                     {
-                        int err = Marshal.GetLastWin32Error();
                         Log.Warn("FileOperations.CopyFileStreaming: cannot open source {Path}", sourcePath);
-                        return Fail($"Cannot open source \"{sourcePath}\" for reading ({Win32ErrorHint(err)}).");
+                        return Fail($"Cannot open source \"{sourcePath}\" for reading ({Win32ErrorHint(readErr)}).");
                     }
 
-                    using (var writeStream = Win32FileWriteStream.Create(destPath))
+                    using (var writeStream = Win32FileWriteStream.Create(destPath, out int writeErr))
                     {
                         if (writeStream == null)
                         {
-                            int err = Marshal.GetLastWin32Error();
                             Log.Warn("FileOperations.CopyFileStreaming: cannot create dest {Path}", destPath);
-                            return Fail($"Cannot create \"{destPath}\" ({Win32ErrorHint(err)}). The destination folder may not exist or may be read-only.");
+                            return Fail($"Cannot create \"{destPath}\" ({Win32ErrorHint(writeErr)}). The destination folder may not exist or may be read-only.");
                         }
 
                         var buffer = ArrayPool<byte>.Shared.Rent(CopyChunkSize);
@@ -621,17 +669,19 @@ namespace XFiles.FileSystem
 
                                     long now = Stopwatch.GetTimestamp();
                                     double elapsedMs = (now - lastReport) * 1000.0 / Stopwatch.Frequency;
-                                    if (fileTotalBytes > 0 && (elapsedMs >= 100 || totalCopied >= fileTotalBytes))
+                                    long overallCopied = fileBytesCopied + totalCopied;
+                                    long overallTotal = fileTotalBytes > 0 ? fileTotalBytes : overallCopied;
+                                    if (overallTotal > 0 && (elapsedMs >= 100 || overallCopied >= overallTotal))
                                     {
                                         lastReport = now;
-                                        if (elapsedMs >= 1000 || totalCopied >= fileTotalBytes)
+                                        if (elapsedMs >= 1000 || overallCopied >= overallTotal)
                                             stats.LogProgress("Copy", fileName);
                                         progress?.Report(new OperationProgress
                                         {
                                             FileName = fileName,
-                                            PercentComplete = (double)totalCopied / fileTotalBytes * 100.0,
-                                            BytesCopied = fileBytesCopied + totalCopied,
-                                            TotalBytes = fileBytesCopied + fileTotalBytes
+                                            PercentComplete = Math.Min(100.0, (double)overallCopied / overallTotal * 100.0),
+                                            BytesCopied = overallCopied,
+                                            TotalBytes = overallTotal
                                         });
                                     }
                                 }
@@ -708,35 +758,49 @@ namespace XFiles.FileSystem
             return await ScanPathsAsync(entries.Select(e => e.FullPath).ToList());
         }
 
-        private static void ScanDirectoryRecursive(string dir, ScanResult result)
+        private static void ScanDirectoryRecursive(string rootDir, ScanResult result)
         {
-            try
-            {
-                var findData = new WIN32_FIND_DATA();
-                IntPtr hFind = FindFirstCompat(dir + "\\*", out findData);
-                if (hFind == new IntPtr(-1)) return;
+            var stack = new Stack<string>();
+            stack.Push(rootDir);
 
-                do
+            while (stack.Count > 0)
+            {
+                string dir = stack.Pop();
+                try
                 {
-                    if (findData.cFileName == "." || findData.cFileName == "..") continue;
-                    if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                    IntPtr hFind = FindFirstCompat(dir + "\\*", out WIN32_FIND_DATA findData);
+                    if (hFind == new IntPtr(-1)) continue;
+
+                    try
                     {
-                        ScanDirectoryRecursive(dir + "\\" + findData.cFileName, result);
+                        do
+                        {
+                            if (findData.cFileName == "." || findData.cFileName == "..") continue;
+                            bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                            bool isReparse = (findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                            if (isDir)
+                            {
+                                if (!isReparse)
+                                    stack.Push(dir + "\\" + findData.cFileName);
+                            }
+                            else
+                            {
+                                result.FileCount++;
+                                long fileSize = ((long)findData.nFileSizeHigh << 32) | findData.nFileSizeLow;
+                                result.TotalBytes += fileSize;
+                            }
+                        }
+                        while (FindNextFileW(hFind, out findData));
                     }
-                    else
+                    finally
                     {
-                        result.FileCount++;
-                        long fileSize = ((long)findData.nFileSizeHigh << 32) | findData.nFileSizeLow;
-                        result.TotalBytes += fileSize;
+                        FindClose(hFind);
                     }
                 }
-                while (FindNextFileW(hFind, out findData));
-
-                FindClose(hFind);
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("ScanDirectoryRecursive: {Dir} error", ex, dir);
+                catch (Exception ex)
+                {
+                    Log.Warn("ScanDirectoryRecursive: {Dir} error", ex, dir);
+                }
             }
         }
 
@@ -915,6 +979,12 @@ namespace XFiles.FileSystem
                         destPath = GetUniqueFilePath(destPath);
                     }
 
+                    if (ArchivePathGuard.IsSamePath(sourcePath, destPath))
+                    {
+                        Log.Warn("FileOperations.Copy: refusing self-overwrite for {Path}", sourcePath);
+                        return Fail($"Cannot copy \"{fileName}\" onto itself.");
+                    }
+
                     long fileSize = GetFileSizePInvoke(sourcePath);
                     Log.Info("FileOperations.Copy: {Source} -> {Dest} ({Size} bytes)", sourcePath, destPath, fileSize);
 
@@ -972,6 +1042,12 @@ namespace XFiles.FileSystem
                         destPath = GetUniqueDirectoryPath(destPath);
                     }
 
+                    if (ArchivePathGuard.IsSameOrDescendantDirectory(sourceDir, destPath))
+                    {
+                        Log.Warn("FileOperations.CopyDirectory: refusing copy into self/descendant {Source} -> {Dest}", sourceDir, destPath);
+                        return Fail($"Cannot copy folder \"{dirName}\" into itself.");
+                    }
+
                     Log.Info("FileOperations.CopyDirectory: {Source} -> {Dest}", sourceDir, destPath);
                     CreateDirectoryCompat(destPath);
 
@@ -1019,76 +1095,96 @@ namespace XFiles.FileSystem
         }
 
         private static OperationResult CopyDirectoryRecursive(
-            string sourceDir, string destDir,
+            string rootSourceDir, string rootDestDir,
             IProgress<OperationProgress> progress, CancellationToken token,
             ref int completedFiles, long totalFiles, ref long completedBytes, long totalBytes,
             Func<string, Task<ConflictDecision>> conflict = null)
         {
-            try
+            var stack = new Stack<(string src, string dst)>();
+            stack.Push((rootSourceDir, rootDestDir));
+
+            while (stack.Count > 0)
             {
-                var findData = new WIN32_FIND_DATA();
-                IntPtr hFind = FindFirstCompat(sourceDir + "\\*", out findData);
-                if (hFind == new IntPtr(-1)) return OperationResult.Success;
+                if (token.IsCancellationRequested) return OperationResult.Cancelled;
+                var (sourceDir, destDir) = stack.Pop();
 
-                do
+                try
                 {
-                    if (token.IsCancellationRequested) { FindClose(hFind); return OperationResult.Cancelled; }
+                    IntPtr hFind = FindFirstCompat(sourceDir + "\\*", out WIN32_FIND_DATA findData);
+                    if (hFind == new IntPtr(-1)) continue;
 
-                    if (findData.cFileName == "." || findData.cFileName == "..") continue;
-                    string fullPath = sourceDir + "\\" + findData.cFileName;
-
-                    if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                    try
                     {
-                        string destSubDir = destDir + "\\" + findData.cFileName;
-                        CreateDirectoryCompat(destSubDir);
-                        var result = CopyDirectoryRecursive(fullPath, destSubDir, progress, token,
-                            ref completedFiles, totalFiles, ref completedBytes, totalBytes, conflict);
-                        if (result != OperationResult.Success) { FindClose(hFind); return result; }
-                    }
-                    else
-                    {
-                        string destFile = destDir + "\\" + findData.cFileName;
-                        if (conflict != null && CheckPathType(destFile) != null)
+                        do
                         {
-                            destFile = ResolveConflictAsync(destFile, conflict, token).GetAwaiter().GetResult();
-                        }
-                        long fileSize = ((long)findData.nFileSizeHigh << 32) | findData.nFileSizeLow;
+                            if (token.IsCancellationRequested) return OperationResult.Cancelled;
 
-                        var result = CopyFileStreaming(fullPath, destFile, progress, findData.cFileName,
-                            completedBytes, totalBytes, token);
+                            if (findData.cFileName == "." || findData.cFileName == "..") continue;
+                            string fullPath = sourceDir + "\\" + findData.cFileName;
+                            bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                            bool isReparse = (findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
-                        if (result != OperationResult.Cancelled)
-                        {
-                            completedFiles++;
-                            completedBytes += fileSize;
-
-                            progress?.Report(new OperationProgress
+                            if (isDir)
                             {
-                                FileName = findData.cFileName,
-                                PercentComplete = totalFiles > 0 ? (double)completedFiles / totalFiles * 100.0 : -1,
-                                FileIndex = completedFiles,
-                                FileTotal = (int)totalFiles,
-                                BytesCopied = completedBytes,
-                                TotalBytes = totalBytes
-                            });
-                        }
+                                if (isReparse) continue;
+                                string destSubDir = destDir + "\\" + findData.cFileName;
+                                CreateDirectoryCompat(destSubDir);
+                                stack.Push((fullPath, destSubDir));
+                            }
+                            else
+                            {
+                                string destFile = destDir + "\\" + findData.cFileName;
+                                if (conflict != null && CheckPathType(destFile) != null)
+                                {
+                                    destFile = ResolveConflictAsync(destFile, conflict, token).GetAwaiter().GetResult();
+                                }
+                                if (ArchivePathGuard.IsSamePath(fullPath, destFile))
+                                {
+                                    Log.Warn("FileOperations.CopyDirectoryRecursive: skipping self-copy {Path}", fullPath);
+                                    continue;
+                                }
 
-                        if (result == OperationResult.Cancelled) { FindClose(hFind); return OperationResult.Cancelled; }
-                        if (result == OperationResult.Failed) { FindClose(hFind); return OperationResult.Failed; }
+                                long fileSize = ((long)findData.nFileSizeHigh << 32) | findData.nFileSizeLow;
+
+                                var result = CopyFileStreaming(fullPath, destFile, progress, findData.cFileName,
+                                    completedBytes, totalBytes, token);
+
+                                if (result != OperationResult.Cancelled)
+                                {
+                                    completedFiles++;
+                                    completedBytes += fileSize;
+
+                                    progress?.Report(new OperationProgress
+                                    {
+                                        FileName = findData.cFileName,
+                                        PercentComplete = totalFiles > 0 ? (double)completedFiles / totalFiles * 100.0 : -1,
+                                        FileIndex = completedFiles,
+                                        FileTotal = (int)totalFiles,
+                                        BytesCopied = completedBytes,
+                                        TotalBytes = totalBytes
+                                    });
+                                }
+
+                                if (result == OperationResult.Cancelled) return OperationResult.Cancelled;
+                                if (result == OperationResult.Failed) return OperationResult.Failed;
+                            }
+                        }
+                        while (FindNextFileW(hFind, out findData));
+                    }
+                    finally
+                    {
+                        FindClose(hFind);
                     }
                 }
-                while (FindNextFileW(hFind, out findData));
-
-                FindClose(hFind);
-            }
-            catch (OperationCanceledException)
-            {
-                return OperationResult.Cancelled;
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("FileOperations.CopyDirectoryRecursive: {Dir} error", ex, sourceDir);
-                return Fail($"Error while copying folder \"{sourceDir}\": {ex.Message}");
+                catch (OperationCanceledException)
+                {
+                    return OperationResult.Cancelled;
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("FileOperations.CopyDirectoryRecursive: {Dir} error", ex, sourceDir);
+                    return Fail($"Error while copying folder \"{sourceDir}\": {ex.Message}");
+                }
             }
 
             return OperationResult.Success;
@@ -1120,6 +1216,12 @@ namespace XFiles.FileSystem
                     else
                     {
                         destPath = GetUniqueFilePath(destPath);
+                    }
+
+                    if (ArchivePathGuard.IsSamePath(sourcePath, destPath))
+                    {
+                        Log.Dbg("FileOperations.Move: source and destination are the same path ({Path}), no-op", sourcePath);
+                        return OperationResult.Success;
                     }
 
                     Log.Info("FileOperations.Move: {Source} -> {Dest}", sourcePath, destPath);
@@ -1203,6 +1305,17 @@ namespace XFiles.FileSystem
                         destPath = GetUniqueDirectoryPath(destPath);
                     }
 
+                    if (ArchivePathGuard.IsSamePath(sourceDir, destPath))
+                    {
+                        Log.Dbg("FileOperations.MoveDirectory: source and destination are the same path ({Path}), no-op", sourceDir);
+                        return OperationResult.Success;
+                    }
+                    if (ArchivePathGuard.IsSameOrDescendantDirectory(sourceDir, destPath))
+                    {
+                        Log.Warn("FileOperations.MoveDirectory: refusing move into self/descendant {Source} -> {Dest}", sourceDir, destPath);
+                        return Fail($"Cannot move folder \"{dirName}\" into itself.");
+                    }
+
                     Log.Info("FileOperations.MoveDirectory: {Source} -> {Dest}", sourceDir, destPath);
 
                     progress?.Report(new OperationProgress
@@ -1262,77 +1375,99 @@ namespace XFiles.FileSystem
             });
         }
 
-        private static OperationResult MoveDirectoryRecursive(string sourceDir, string destDir, IProgress<OperationProgress> progress, CancellationToken token = default, Func<string, Task<ConflictDecision>> conflict = null)
+        private static OperationResult MoveDirectoryRecursive(string rootSourceDir, string rootDestDir, IProgress<OperationProgress> progress, CancellationToken token = default, Func<string, Task<ConflictDecision>> conflict = null)
         {
-            try
+            var stack = new Stack<(string src, string dst)>();
+            var emptySrcDirs = new List<string>();
+            stack.Push((rootSourceDir, rootDestDir));
+
+            while (stack.Count > 0)
             {
-                var findData = new WIN32_FIND_DATA();
-                IntPtr hFind = FindFirstCompat(sourceDir + "\\*", out findData);
-                if (hFind == new IntPtr(-1)) return OperationResult.Success;
+                if (token.IsCancellationRequested) return OperationResult.Cancelled;
+                var (sourceDir, destDir) = stack.Pop();
 
-                do
+                try
                 {
-                    if (token.IsCancellationRequested) { FindClose(hFind); return OperationResult.Cancelled; }
+                    IntPtr hFind = FindFirstCompat(sourceDir + "\\*", out WIN32_FIND_DATA findData);
+                    if (hFind == new IntPtr(-1)) continue;
 
-                    if (findData.cFileName == "." || findData.cFileName == "..") continue;
-                    string fullPath = sourceDir + "\\" + findData.cFileName;
-
-                    if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                    try
                     {
-                        string destSubDir = destDir + "\\" + findData.cFileName;
-                        CreateDirectoryCompat(destSubDir);
-                        var result = MoveDirectoryRecursive(fullPath, destSubDir, progress, token, conflict);
-                        if (result != OperationResult.Success) { FindClose(hFind); return result; }
+                        do
+                        {
+                            if (token.IsCancellationRequested) return OperationResult.Cancelled;
+
+                            if (findData.cFileName == "." || findData.cFileName == "..") continue;
+                            string fullPath = sourceDir + "\\" + findData.cFileName;
+                            bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                            bool isReparse = (findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+                            if (isDir)
+                            {
+                                if (isReparse) continue;
+                                string destSubDir = destDir + "\\" + findData.cFileName;
+                                CreateDirectoryCompat(destSubDir);
+                                stack.Push((fullPath, destSubDir));
+                                emptySrcDirs.Add(fullPath);
+                            }
+                            else
+                            {
+                                string destFile = destDir + "\\" + findData.cFileName;
+                                if (conflict != null && CheckPathType(destFile) != null)
+                                {
+                                    destFile = ResolveConflictAsync(destFile, conflict, token).GetAwaiter().GetResult();
+                                }
+                                if (ArchivePathGuard.IsSamePath(fullPath, destFile))
+                                    continue;
+
+                                bool ok = MoveFileCompat(fullPath, destFile);
+                                if (!ok)
+                                {
+                                    // Fallback: streaming copy + delete
+                                    long fileSize = ((long)findData.nFileSizeHigh << 32) | findData.nFileSizeLow;
+                                    var copyResult = CopyFileStreaming(fullPath, destFile, progress, findData.cFileName, 0, fileSize, token);
+                                    if (copyResult != OperationResult.Success)
+                                    {
+                                        Log.Warn("FileOperations.MoveDirectoryRecursive: failed to move {File}", fullPath);
+                                        return copyResult;
+                                    }
+                                    bool deleted = DeleteFileCompat(fullPath);
+                                    if (!deleted)
+                                    {
+                                        int delErr = Marshal.GetLastWin32Error();
+                                        Log.Warn("FileOperations.MoveDirectoryRecursive: copy succeeded but delete failed for {File}: error {Error}", fullPath, delErr);
+                                        return Fail($"Copied \"{fullPath}\" but could not remove the original ({Win32ErrorHint(delErr)}).");
+                                    }
+                                }
+
+                                progress?.Report(new OperationProgress
+                                {
+                                    FileName = findData.cFileName,
+                                    PercentComplete = -1
+                                });
+                            }
+                        }
+                        while (FindNextFileW(hFind, out findData));
                     }
-                    else
+                    finally
                     {
-                        string destFile = destDir + "\\" + findData.cFileName;
-                        if (conflict != null && CheckPathType(destFile) != null)
-                        {
-                            destFile = ResolveConflictAsync(destFile, conflict, token).GetAwaiter().GetResult();
-                        }
-                        bool ok = MoveFileCompat(fullPath, destFile);
-                        if (!ok)
-                        {
-                            // Fallback: streaming copy + delete
-                            long fileSize = ((long)findData.nFileSizeHigh << 32) | findData.nFileSizeLow;
-                            var copyResult = CopyFileStreaming(fullPath, destFile, progress, findData.cFileName, 0, fileSize, token);
-                            if (copyResult != OperationResult.Success)
-                            {
-                                Log.Warn("FileOperations.MoveDirectoryRecursive: failed to move {File}", fullPath);
-                                FindClose(hFind);
-                                return copyResult;
-                            }
-                            bool deleted = DeleteFileCompat(fullPath);
-                            if (!deleted)
-                            {
-                                int delErr = Marshal.GetLastWin32Error();
-                                Log.Warn("FileOperations.MoveDirectoryRecursive: copy succeeded but delete failed for {File}: error {Error}", fullPath, delErr);
-                                FindClose(hFind);
-                                return Fail($"Copied \"{fullPath}\" but could not remove the original ({Win32ErrorHint(delErr)}).");
-                            }
-                        }
-
-                        progress?.Report(new OperationProgress
-                        {
-                            FileName = findData.cFileName,
-                            PercentComplete = -1
-                        });
+                        FindClose(hFind);
                     }
                 }
-                while (FindNextFileW(hFind, out findData));
+                catch (OperationCanceledException)
+                {
+                    return OperationResult.Cancelled;
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("FileOperations.MoveDirectoryRecursive: {Dir} error", ex, sourceDir);
+                    return Fail($"Error while moving folder \"{sourceDir}\": {ex.Message}");
+                }
+            }
 
-                FindClose(hFind);
-            }
-            catch (OperationCanceledException)
-            {
-                return OperationResult.Cancelled;
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("FileOperations.MoveDirectoryRecursive: {Dir} error", ex, sourceDir);
-                return Fail($"Error while moving folder \"{sourceDir}\": {ex.Message}");
-            }
+            // Clean up now-empty source subdirectories bottom-up
+            for (int i = emptySrcDirs.Count - 1; i >= 0; i--)
+                RemoveDirectoryCompat(emptySrcDirs[i]);
 
             return OperationResult.Success;
         }
@@ -1461,32 +1596,51 @@ namespace XFiles.FileSystem
             });
         }
 
-        private static void RemoveDirectoriesRecursive(string dir)
+        private static void RemoveDirectoriesRecursive(string rootDir)
         {
-            try
-            {
-                var findData = new WIN32_FIND_DATA();
-                IntPtr hFind = FindFirstCompat(dir + "\\*", out findData);
-                if (hFind == new IntPtr(-1)) return;
+            var stack = new Stack<string>();
+            var toRemove = new List<string>();
+            stack.Push(rootDir);
 
-                do
+            while (stack.Count > 0)
+            {
+                string dir = stack.Pop();
+                try
                 {
-                    if (findData.cFileName == "." || findData.cFileName == "..") continue;
-                    if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                    IntPtr hFind = FindFirstCompat(dir + "\\*", out WIN32_FIND_DATA findData);
+                    if (hFind == new IntPtr(-1)) continue;
+
+                    try
                     {
-                        string subDir = dir + "\\" + findData.cFileName;
-                        RemoveDirectoriesRecursive(subDir);
-                        RemoveDirectoryCompat(subDir);
+                        do
+                        {
+                            if (findData.cFileName == "." || findData.cFileName == "..") continue;
+                            bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                            bool isReparse = (findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                            if (isDir)
+                            {
+                                string subDir = dir + "\\" + findData.cFileName;
+                                toRemove.Add(subDir);
+                                // Remove junction itself without descending into its target.
+                                if (!isReparse)
+                                    stack.Push(subDir);
+                            }
+                        }
+                        while (FindNextFileW(hFind, out findData));
+                    }
+                    finally
+                    {
+                        FindClose(hFind);
                     }
                 }
-                while (FindNextFileW(hFind, out findData));
+                catch (Exception ex)
+                {
+                    Log.Warn("RemoveDirectoriesRecursive: {Dir} error", ex, dir);
+                }
+            }
 
-                FindClose(hFind);
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("RemoveDirectoriesRecursive: {Dir} error", ex, dir);
-            }
+            for (int i = toRemove.Count - 1; i >= 0; i--)
+                RemoveDirectoryCompat(toRemove[i]);
         }
 
         /// <summary>
@@ -1721,10 +1875,19 @@ namespace XFiles.FileSystem
 
                                 if (entry.IsDirectory) continue;
 
+                                // Zip-slip guard: ensure extracted entry stays strictly inside destDir.
+                                if (!ArchivePathGuard.TryResolveSafeDestPath(destDir, entry.Key, out string entryDestPath))
+                                {
+                                    failedEntries++;
+                                    if (firstError == null)
+                                        firstError = "Skipped unsafe archive entry \"" + entry.Key + "\" (path traversal).";
+                                    Log.Warn("Extract: blocked unsafe archive entry path {Key}", entry.Key);
+                                    continue;
+                                }
+
                                 if (!overwriteAll && conflictCallback != null)
                                 {
-                                    string destPath = System.IO.Path.Combine(destDir, entry.Key);
-                                    if (CheckPathType(destPath) == "file")
+                                    if (CheckPathType(entryDestPath) == "file")
                                     {
                                         int decision = await conflictCallback(entry.Key);
                                         switch (decision)
@@ -1755,15 +1918,15 @@ namespace XFiles.FileSystem
                                     TotalBytes = totalBytes
                                 });
 
-                                // Ensure parent directory exists
-                                string entryDestPath = System.IO.Path.Combine(destDir, entry.Key);
+                                // Ensure full parent directory tree exists (handles nested entries without explicit dir records)
                                 string entryParentDir = System.IO.Path.GetDirectoryName(entryDestPath);
                                 if (entryParentDir != null && CheckPathType(entryParentDir) == null)
                                 {
-                                    CreateDirectoryCompat(entryParentDir);
+                                    EnsureDirectoryTreeCompat(entryParentDir);
                                 }
 
                                 // Extract with cancel support via chunked copy
+                                bool cancelledEntry = false;
                                 using (var entryStream = entry.OpenEntryStream())
                                 {
                                     if (entryStream == null)
@@ -1775,11 +1938,10 @@ namespace XFiles.FileSystem
                                         continue;
                                     }
 
-                                    using (var writeStream = Win32FileWriteStream.Create(entryDestPath))
+                                    using (var writeStream = Win32FileWriteStream.Create(entryDestPath, out int errCode))
                                     {
                                         if (writeStream == null)
                                         {
-                                            int errCode = Marshal.GetLastWin32Error();
                                             failedEntries++;
                                             if (firstError == null)
                                                 firstError = "Could not create \"" + entryDestPath + "\" (Win32 error " + errCode + "). Check that the destination folder exists and is writable.";
@@ -1796,7 +1958,10 @@ namespace XFiles.FileSystem
                                         do
                                         {
                                             if (token.IsCancellationRequested)
-                                                return new ExtractResult { Result = OperationResult.Cancelled };
+                                            {
+                                                cancelledEntry = true;
+                                                break;
+                                            }
 
                                             bytesRead = entryStream.Read(buffer, 0, CopyChunkSize);
                                             if (bytesRead > 0)
@@ -1823,6 +1988,12 @@ namespace XFiles.FileSystem
                                         }
                                         while (bytesRead > 0);
                                     }
+                                }
+
+                                if (cancelledEntry)
+                                {
+                                    try { DeleteFileCompat(entryDestPath); } catch { }
+                                    return new ExtractResult { Result = OperationResult.Cancelled };
                                 }
 
                                 completedFiles++;
@@ -1967,7 +2138,8 @@ namespace XFiles.FileSystem
                         {
                             string normalizedInternal = internalPath.Replace('\\', '/').Trim('/');
                             var entry = archive.Entries.FirstOrDefault(e =>
-                                e.Key.Replace('\\', '/').Trim('/') == normalizedInternal);
+                                !string.IsNullOrEmpty(e.Key) &&
+                                string.Equals(e.Key.Replace('\\', '/').Trim('/'), normalizedInternal, StringComparison.OrdinalIgnoreCase));
 
                             if (entry == null || entry.IsDirectory)
                             {
@@ -1989,6 +2161,7 @@ namespace XFiles.FileSystem
                             }
 
                             // Extract via OpenEntryStream + Win32FileWriteStream (no WriteToDirectory)
+                            bool cancelledSingle = false;
                             using (var entryStream = entry.OpenEntryStream())
                             {
                                 if (entryStream == null)
@@ -1997,11 +2170,10 @@ namespace XFiles.FileSystem
                                     return Fail($"Cannot read the entry \"{internalPath}\" inside the archive.");
                                 }
 
-                                using (var writeStream = Win32FileWriteStream.Create(destPath))
+                                using (var writeStream = Win32FileWriteStream.Create(destPath, out int err))
                                 {
                                     if (writeStream == null)
                                     {
-                                        int err = Marshal.GetLastWin32Error();
                                         Log.Warn("ExtractFile: cannot create dest file {Path}", destPath);
                                         return Fail($"Cannot create \"{destPath}\" ({Win32ErrorHint(err)}). The destination folder may not exist or may be read-only.");
                                     }
@@ -2014,7 +2186,11 @@ namespace XFiles.FileSystem
 
                                     do
                                     {
-                                        if (token.IsCancellationRequested) return OperationResult.Cancelled;
+                                        if (token.IsCancellationRequested)
+                                        {
+                                            cancelledSingle = true;
+                                            break;
+                                        }
 
                                         bytesRead = entryStream.Read(buffer, 0, CopyChunkSize);
                                         if (bytesRead > 0)
@@ -2039,6 +2215,12 @@ namespace XFiles.FileSystem
                                     }
                                     while (bytesRead > 0);
                                 }
+                            }
+
+                            if (cancelledSingle)
+                            {
+                                try { DeleteFileCompat(destPath); } catch { }
+                                return OperationResult.Cancelled;
                             }
 
                             Log.Info("ExtractFile: extracted {File} -> {Dest}", fileName, destPath);
@@ -2100,7 +2282,7 @@ namespace XFiles.FileSystem
 
         public static string GetUniqueFilePath(string path)
         {
-            if (CheckPathType(path) != "file") return path;
+            if (CheckPathType(path) == null) return path;
 
             string dir = Path.GetDirectoryName(path);
             string nameNoExt = Path.GetFileNameWithoutExtension(path);
@@ -2110,10 +2292,10 @@ namespace XFiles.FileSystem
             var match = System.Text.RegularExpressions.Regex.Match(nameNoExt, @"^(.+?)\s*\((\d+)\)$");
             string baseName;
             int startIdx;
-            if (match.Success)
+            if (match.Success && int.TryParse(match.Groups[2].Value, out int parsed) && parsed < int.MaxValue - 10000)
             {
                 baseName = match.Groups[1].Value;
-                startIdx = int.Parse(match.Groups[2].Value) + 1;
+                startIdx = parsed + 1;
             }
             else
             {
@@ -2132,7 +2314,7 @@ namespace XFiles.FileSystem
 
         public static string GetUniqueDirectoryPath(string path)
         {
-            if (CheckPathType(path) != "directory") return path;
+            if (CheckPathType(path) == null) return path;
 
             string parent = Path.GetDirectoryName(path);
             string name = Path.GetFileName(path);
@@ -2141,10 +2323,10 @@ namespace XFiles.FileSystem
             var match = System.Text.RegularExpressions.Regex.Match(name, @"^(.+?)\s*\((\d+)\)$");
             string baseName;
             int startIdx;
-            if (match.Success)
+            if (match.Success && int.TryParse(match.Groups[2].Value, out int parsed) && parsed < int.MaxValue - 10000)
             {
                 baseName = match.Groups[1].Value;
-                startIdx = int.Parse(match.Groups[2].Value) + 1;
+                startIdx = parsed + 1;
             }
             else
             {
@@ -2178,10 +2360,10 @@ namespace XFiles.FileSystem
             var match = System.Text.RegularExpressions.Regex.Match(name, @"^(.+?)\s*\((\d+)\)$");
             string baseName;
             int startIdx;
-            if (match.Success)
+            if (match.Success && int.TryParse(match.Groups[2].Value, out int parsed) && parsed < int.MaxValue - 10000)
             {
                 baseName = match.Groups[1].Value;
-                startIdx = int.Parse(match.Groups[2].Value) + 1;
+                startIdx = parsed + 1;
             }
             else
             {
@@ -2213,10 +2395,10 @@ namespace XFiles.FileSystem
             var match = System.Text.RegularExpressions.Regex.Match(nameNoExt, @"^(.+?)\s*\(Copy\s+(\d+)\)$");
             string baseName;
             int startIdx;
-            if (match.Success)
+            if (match.Success && int.TryParse(match.Groups[2].Value, out int parsed) && parsed < int.MaxValue - 10000)
             {
                 baseName = match.Groups[1].Value;
-                startIdx = int.Parse(match.Groups[2].Value) + 1;
+                startIdx = parsed + 1;
             }
             else
             {
@@ -2408,7 +2590,7 @@ namespace XFiles.FileSystem
                     using (var archive = SharpCompress.Archives.Zip.ZipArchive.Create())
                     {
                         int fileIndex = 0;
-                        var allFiles = new List<string>();
+                        var allEntries = new List<(string FullPath, string EntryName)>();
 
                         foreach (var sourcePath in sourcePaths)
                         {
@@ -2416,29 +2598,35 @@ namespace XFiles.FileSystem
                             Log.Verb("FileOperations.CreateZip(multi): source {Source} type={Type}", sourcePath, pathType ?? "null");
                             if (pathType == "file")
                             {
-                                allFiles.Add(sourcePath);
+                                allEntries.Add((sourcePath, System.IO.Path.GetFileName(sourcePath)));
                             }
                             else if (pathType == "directory")
                             {
-                                allFiles.AddRange(EnumerateFilesRecursive(sourcePath));
+                                foreach (var f in EnumerateFilesRecursive(sourcePath))
+                                {
+                                    string relName = ArchivePathGuard.BuildRelativeZipEntryName(sourcePath, f, includeRootFolderName: true);
+                                    allEntries.Add((f, relName));
+                                }
                             }
                             else
                             {
                                 Log.Warn("FileOperations.CreateZip(multi): source not found {Source}", sourcePath);
                             }
                         }
-                        Log.Info("FileOperations.CreateZip(multi): {Count} files to compress", allFiles.Count);
+                        Log.Info("FileOperations.CreateZip(multi): {Count} files to compress", allEntries.Count);
 
                         // SharpCompress reads entry streams lazily during SaveTo, so the
                         // streams must stay open until after SaveZipWithProgress completes.
                         var openStreams = new List<Stream>();
                         try
                         {
-                            foreach (var file in allFiles)
+                            long zipTotal = 0;
+                            foreach (var item in allEntries)
                             {
                                 if (token.IsCancellationRequested) return OperationResult.Cancelled;
 
-                                string entryName = System.IO.Path.GetFileName(file);
+                                string file = item.FullPath;
+                                string entryName = item.EntryName;
 
                                 var stream = Win32FileStream.OpenRead(file);
                                 if (stream == null)
@@ -2447,6 +2635,7 @@ namespace XFiles.FileSystem
                                     continue;
                                 }
                                 openStreams.Add(stream);
+                                zipTotal += stream.Length;
                                 archive.AddEntry(entryName, stream);
                                 Log.Verb("FileOperations.CreateZip(multi): added {Entry} ({Size} bytes)", entryName, stream.Length);
 
@@ -2456,13 +2645,10 @@ namespace XFiles.FileSystem
                                     FileName = entryName,
                                     PercentComplete = -1,
                                     FileIndex = fileIndex,
-                                    FileTotal = allFiles.Count
+                                    FileTotal = allEntries.Count
                                 });
                             }
                             Log.Info("FileOperations.CreateZip(multi): added {Count} entries total", fileIndex);
-
-                            long zipTotal = 0;
-                            foreach (var f in allFiles) zipTotal += GetFileSizePInvoke(f);
 
                             if (!SaveZipWithProgress(archive, zipPath, zipTotal, progress, token))
                             {
@@ -2550,36 +2736,50 @@ namespace XFiles.FileSystem
             });
         }
 
-        private static void ListDirectoryRecursive(string dir, List<string> entries, ref int folderCount)
+        private static void ListDirectoryRecursive(string rootDir, List<string> entries, ref int folderCount)
         {
-            try
-            {
-                var findData = new WIN32_FIND_DATA();
-                IntPtr hFind = FindFirstCompat(dir + "\\*", out findData);
-                if (hFind == new IntPtr(-1)) return;
+            var stack = new Stack<string>();
+            stack.Push(rootDir);
 
-                do
+            while (stack.Count > 0)
+            {
+                string dir = stack.Pop();
+                try
                 {
-                    if (findData.cFileName == "." || findData.cFileName == "..") continue;
-                    string fullPath = dir + "\\" + findData.cFileName;
-                    if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                    IntPtr hFind = FindFirstCompat(dir + "\\*", out WIN32_FIND_DATA findData);
+                    if (hFind == new IntPtr(-1)) continue;
+
+                    try
                     {
-                        entries.Add(fullPath + "\\");
-                        folderCount++;
-                        ListDirectoryRecursive(fullPath, entries, ref folderCount);
+                        do
+                        {
+                            if (findData.cFileName == "." || findData.cFileName == "..") continue;
+                            string fullPath = dir + "\\" + findData.cFileName;
+                            bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                            bool isReparse = (findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                            if (isDir)
+                            {
+                                entries.Add(fullPath + "\\");
+                                folderCount++;
+                                if (!isReparse)
+                                    stack.Push(fullPath);
+                            }
+                            else
+                            {
+                                entries.Add(fullPath);
+                            }
+                        }
+                        while (FindNextFileW(hFind, out findData));
                     }
-                    else
+                    finally
                     {
-                        entries.Add(fullPath);
+                        FindClose(hFind);
                     }
                 }
-                while (FindNextFileW(hFind, out findData));
-
-                FindClose(hFind);
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("FileOperations.ListDirectoryRecursive: {Dir} error", ex, dir);
+                catch (Exception ex)
+                {
+                    Log.Warn("FileOperations.ListDirectoryRecursive: {Dir} error", ex, dir);
+                }
             }
         }
     }

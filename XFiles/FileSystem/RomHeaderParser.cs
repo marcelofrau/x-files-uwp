@@ -15,7 +15,7 @@ namespace XFiles.FileSystem
         private static readonly HashSet<string> RomExtensions =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
-                ".nes", ".sfc",
+                ".nes", ".sfc", ".smc",
                 ".gb", ".gbc", ".gba",
                 ".gen", ".md",
                 ".sms", ".gg",
@@ -53,7 +53,7 @@ namespace XFiles.FileSystem
             title = null;
             system = null;
 
-            if (headerBytes == null || headerBytes.Length < 16)
+            if (headerBytes == null || headerBytes.Length < 16 || string.IsNullOrEmpty(ext))
                 return false;
 
             switch (ext.ToLowerInvariant())
@@ -61,6 +61,7 @@ namespace XFiles.FileSystem
                 case ".nes":
                     return TryParseNes(headerBytes, out title, out system);
                 case ".sfc":
+                case ".smc":
                     return TryParseSnes(headerBytes, out title, out system);
                 case ".gb":
                     return TryParseGameBoy(headerBytes, false, out title, out system);
@@ -162,12 +163,14 @@ namespace XFiles.FileSystem
         {
             system = "SNES";
 
-            // Try HiROM (0xFFC0) first — more common in modern games
+            // Try HiROM (0xFFC0) and LoROM (0x7FC0), plus +0x200 for 512-byte SMC copier headers
             if (TryExtractSnesTitle(data, 0xFFC0, out title))
                 return true;
-
-            // Try LoROM (0x7FC0)
+            if (TryExtractSnesTitle(data, 0x101C0, out title))
+                return true;
             if (TryExtractSnesTitle(data, 0x7FC0, out title))
+                return true;
+            if (TryExtractSnesTitle(data, 0x81C0, out title))
                 return true;
 
             return false;
@@ -239,34 +242,25 @@ namespace XFiles.FileSystem
             system = "Genesis/Mega Drive";
             title = null;
 
-            // Genesis title at 0x120, 48 bytes
-            // Each character is 2 bytes big-endian (high byte usually 0x00, low byte = ASCII)
-            // We use only the low byte of each pair
+            // Genesis/Mega Drive domestic title at 0x120 (48 bytes ASCII, space-padded)
+            // and overseas title at 0x150 (48 bytes ASCII).
             if (data.Length < 0x150)
                 return false;
 
-            var chars = new char[24]; // 48 bytes / 2 = 24 characters
-            int validCount = 0;
+            // Standard 1-byte ASCII at 0x120
+            title = ExtractAscii(data, 0x120, 48);
+            if (!string.IsNullOrEmpty(title) && title.Length >= 2)
+                return true;
 
-            for (int i = 0; i < 24; i++)
+            // Fallback: overseas title at 0x150 if domestic slot was empty
+            if (data.Length >= 0x180)
             {
-                byte low = data[0x120 + i * 2 + 1];
-                if (low >= 0x20 && low <= 0x7E)
-                {
-                    chars[validCount] = (char)low;
-                    validCount++;
-                }
-                else if (low == 0x00)
-                {
-                    break; // padding
-                }
+                title = ExtractAscii(data, 0x150, 48);
+                if (!string.IsNullOrEmpty(title) && title.Length >= 2)
+                    return true;
             }
 
-            if (validCount < 2)
-                return false;
-
-            title = new string(chars, 0, validCount).Trim();
-            return title.Length >= 2;
+            return false;
         }
 
         private static bool TryParseMasterSystem(byte[] data, out string title, out string system)
@@ -496,8 +490,8 @@ namespace XFiles.FileSystem
         }
 
         /// <summary>
-        /// Extract ASCII string from byte array, trimming null bytes and spaces.
-        /// Only includes printable characters (0x20-0x7E).
+        /// Extract null-terminated ASCII string from byte array, trimming spaces.
+        /// Stops at the first 0x00 terminator and only includes printable ASCII (0x20-0x7E).
         /// </summary>
         private static string ExtractAscii(byte[] data, int offset, int maxLen)
         {
@@ -507,6 +501,8 @@ namespace XFiles.FileSystem
             for (int i = offset; i < end; i++)
             {
                 byte b = data[i];
+                if (b == 0x00)
+                    break;
                 if (b >= 0x20 && b <= 0x7E)
                     validCount++;
             }
@@ -520,11 +516,14 @@ namespace XFiles.FileSystem
             for (int i = offset; i < end && idx < validCount; i++)
             {
                 byte b = data[i];
+                if (b == 0x00)
+                    break;
                 if (b >= 0x20 && b <= 0x7E)
                     chars[idx++] = (char)b;
             }
 
-            return new string(chars).Trim();
+            string trimmed = new string(chars, 0, idx).Trim();
+            return trimmed.Length >= 2 ? trimmed : null;
         }
     }
 }

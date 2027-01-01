@@ -308,7 +308,7 @@ namespace XFiles.Controls
             if (attrs != 0) AddRow("Attributes", FormatAttributes(attrs));
             PermissionsHint.Visibility = Visibility.Visible;
 
-            if (isImage || isAudio || ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+            if (isImage || isAudio || isVideo || ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
             {
                 StatusText.Text = "Reading file info…";
                 var ct = _scanCts.Token;
@@ -374,23 +374,55 @@ namespace XFiles.Controls
                 var ct = _scanCts.Token;
                 _ = Task.Run(() =>
                 {
-                    string content = null;
-                    try { content = System.IO.File.ReadAllText(path); } catch { }
-                    if (ct.IsCancellationRequested || content == null) return;
+                    const long MaxTextStatsBytes = 4 * 1024 * 1024;
+                    byte[] raw = null;
+                    bool truncated = false;
+                    try
+                    {
+                        using (var stream = NativeFs.OpenReadStream(path))
+                        {
+                            if (stream != null)
+                            {
+                                truncated = stream.Length > MaxTextStatsBytes;
+                                int toRead = (int)Math.Min(stream.Length, MaxTextStatsBytes);
+                                raw = new byte[toRead];
+                                int total = 0;
+                                while (total < toRead)
+                                {
+                                    if (ct.IsCancellationRequested) return;
+                                    int n = stream.Read(raw, total, toRead - total);
+                                    if (n <= 0) break;
+                                    total += n;
+                                }
+                                if (total < toRead) Array.Resize(ref raw, total);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn("FilePropertiesDialog: text stats read failed for {Path}", ex, path);
+                    }
+
+                    if (ct.IsCancellationRequested || raw == null) return;
+                    EncodingDetector.Detect(raw, out var enc, out _);
+                    string content = enc.GetString(raw);
                     int lineCount = 0;
                     int wordCount = 0;
                     int charCount = content.Length;
                     bool inWord = false;
-                    foreach (char c in content)
+                    for (int i = 0; i < content.Length; i++)
                     {
-                        if (c == '\n' || c == '\r')
+                        char c = content[i];
+                        if (c == '\r')
                         {
-                            if (c == '\r' || (lineCount == 0 && c == '\n'))
-                                lineCount++;
-                            if (c == '\n')
-                            {
-                                if (inWord) { wordCount++; inWord = false; }
-                            }
+                            lineCount++;
+                            if (inWord) { wordCount++; inWord = false; }
+                            if (i + 1 < content.Length && content[i + 1] == '\n') i++;
+                        }
+                        else if (c == '\n')
+                        {
+                            lineCount++;
+                            if (inWord) { wordCount++; inWord = false; }
                         }
                         else if (char.IsWhiteSpace(c))
                         {
@@ -402,14 +434,16 @@ namespace XFiles.Controls
                         }
                     }
                     if (inWord) wordCount++;
-                    if (lineCount == 0 && charCount > 0) lineCount = 1;
+                    if (charCount > 0 && content[charCount - 1] != '\n' && content[charCount - 1] != '\r')
+                        lineCount++;
 
-                    Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
+                    string suffix = truncated ? "+" : "";
+                    _ = Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
                     {
                         if (ct.IsCancellationRequested) return;
-                        AddRow("Lines", lineCount.ToString("N0"), force: true);
-                        AddRow("Words", wordCount.ToString("N0"), force: true);
-                        AddRow("Characters", charCount.ToString("N0"), force: true);
+                        AddRow("Lines", lineCount.ToString("N0") + suffix, force: true);
+                        AddRow("Words", wordCount.ToString("N0") + suffix, force: true);
+                        AddRow("Characters", charCount.ToString("N0") + suffix, force: true);
                         StatusText.Text = "";
                     });
                 });

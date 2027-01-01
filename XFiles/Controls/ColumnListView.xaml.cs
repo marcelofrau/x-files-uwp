@@ -292,7 +292,6 @@ namespace XFiles.Controls
             [".ams"]  = "filetype-audio-x-generic-24.png",
             [".mt2"]  = "filetype-audio-x-generic-24.png",
             [".pol"]  = "filetype-audio-x-generic-24.png",
-            [".ppm"]  = "filetype-audio-x-generic-24.png",
             [".cba"]  = "filetype-audio-x-generic-24.png",
             [".psm"]  = "filetype-audio-x-generic-24.png",
             [".j2b"]  = "filetype-audio-x-generic-24.png",

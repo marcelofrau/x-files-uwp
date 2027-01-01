@@ -1,18 +1,19 @@
 using System;
-using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace XFiles.FileSystem
 {
     /// <summary>
-    /// System.IO.Stream backed by Win32 P/Invoke (CreateFileFromAppW + WriteFile).
+    /// System.IO.Stream backed by Win32 P/Invoke (NativeFs + WriteFile).
     /// Required because System.IO.FileStream doesn't work in UWP sandbox on Xbox.
     /// Supports Write + Seek (needed for SharpCompress archive output).
+    /// Owns a SafeFileHandle so native handles cannot leak if Dispose is missed.
     /// </summary>
     internal class Win32FileWriteStream : Stream
     {
-        private readonly IntPtr _handle;
+        private readonly SafeFileHandle _handle;
         private long _position;
         private bool _disposed;
 
@@ -21,18 +22,14 @@ namespace XFiles.FileSystem
         private const uint CREATE_ALWAYS = 2;
         private const uint FILE_ATTRIBUTE_NORMAL = 0x80;
 
-
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool WriteFile(
-            IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite,
+            SafeFileHandle hFile, IntPtr lpBuffer, uint nNumberOfBytesToWrite,
             out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetFilePointerEx(
-            IntPtr hFile, long lDistanceToMove, out long lpNewFilePointer, uint dwMoveMethod);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CloseHandle(IntPtr hObject);
+            SafeFileHandle hFile, long lDistanceToMove, out long lpNewFilePointer, uint dwMoveMethod);
 
         private const uint FILE_BEGIN = 0;
         private const uint FILE_CURRENT = 1;
@@ -40,25 +37,32 @@ namespace XFiles.FileSystem
 
         public static Win32FileWriteStream Create(string filePath)
         {
+            return Create(filePath, out int _);
+        }
+
+        public static Win32FileWriteStream Create(string filePath, out int win32Error)
+        {
             // NativeFs picks the working backend for the volume (see NativeFs).
             IntPtr hFile = NativeFs.OpenFile(
                 filePath, GENERIC_WRITE,
                 FILE_SHARE_READ,
                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-                out FsBackend backend, out int error);
+                out FsBackend backend, out win32Error);
 
             if (hFile == (IntPtr)(-1))
             {
-                Log.Warn("Win32FileWriteStream.Create: cannot open {Path} for write, Win32 error={Error}", filePath, error);
+                Log.Warn("Win32FileWriteStream.Create: cannot open {Path} for write, Win32 error={Error}", filePath, win32Error);
                 return null;
             }
 
+            var safeHandle = new SafeFileHandle(hFile, ownsHandle: true);
             Log.Verb("Win32FileWriteStream.Create: {Path} via {Backend}", filePath, NativeFs.BackendName(backend));
 
-            return new Win32FileWriteStream(hFile);
+            win32Error = 0;
+            return new Win32FileWriteStream(safeHandle);
         }
 
-        private Win32FileWriteStream(IntPtr handle)
+        private Win32FileWriteStream(SafeFileHandle handle)
         {
             _handle = handle;
             _position = 0;
@@ -78,24 +82,22 @@ namespace XFiles.FileSystem
         public override void Write(byte[] buffer, int offset, int count)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(Win32FileWriteStream));
+            if (buffer == null) throw new ArgumentNullException(nameof(buffer));
+            if (offset < 0) throw new ArgumentOutOfRangeException(nameof(offset));
+            if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
+            if (buffer.Length - offset < count) throw new ArgumentException("Offset and length exceed buffer bounds.");
+            if (count == 0) return;
 
-            byte[] writeBuf = buffer;
-            byte[] poolBuf = null;
-
-            if (offset != 0)
-            {
-                poolBuf = ArrayPool<byte>.Shared.Rent(count);
-                Array.Copy(buffer, offset, poolBuf, 0, count);
-                writeBuf = poolBuf;
-            }
-
+            GCHandle pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
             try
             {
-                int remaining = count;
-                while (remaining > 0)
+                int writtenTotal = 0;
+                while (writtenTotal < count)
                 {
+                    int remaining = count - writtenTotal;
+                    IntPtr ptr = Marshal.UnsafeAddrOfPinnedArrayElement(buffer, offset + writtenTotal);
                     uint bytesWritten;
-                    bool ok = WriteFile(_handle, writeBuf, (uint)remaining, out bytesWritten, IntPtr.Zero);
+                    bool ok = WriteFile(_handle, ptr, (uint)remaining, out bytesWritten, IntPtr.Zero);
 
                     if (!ok)
                     {
@@ -107,18 +109,14 @@ namespace XFiles.FileSystem
                     if (bytesWritten == 0)
                         throw new IOException("WriteFile wrote 0 bytes");
 
-                    remaining -= (int)bytesWritten;
-
-                    if (remaining > 0)
-                        Array.Copy(writeBuf, (int)bytesWritten, writeBuf, 0, remaining);
+                    writtenTotal += (int)bytesWritten;
                 }
 
                 _position += count;
             }
             finally
             {
-                if (poolBuf != null)
-                    ArrayPool<byte>.Shared.Return(poolBuf);
+                pin.Free();
             }
         }
 
@@ -151,7 +149,8 @@ namespace XFiles.FileSystem
         {
             if (!_disposed)
             {
-                CloseHandle(_handle);
+                if (disposing)
+                    _handle?.Dispose();
                 _disposed = true;
             }
             base.Dispose(disposing);

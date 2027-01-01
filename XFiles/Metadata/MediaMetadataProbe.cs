@@ -172,7 +172,7 @@ namespace XFiles.Metadata
         private static int SkipId3v2(byte[] data)
         {
             if (data.Length < 10 || data[0] != 'I' || data[1] != 'D' || data[2] != '3') return 0;
-            if ((data[3] & 0xEF) > 0x04) return 0; // future major version — bail
+            if (data[3] > 0x04) return 0; // future major version — bail
             int size = Synchsafe(data, 6);
             int offset = 10 + size;
             if ((data[5] & 0x40) != 0 && offset + 4 <= data.Length)
@@ -185,7 +185,7 @@ namespace XFiles.Metadata
         private static int Synchsafe(byte[] b, int o)
         {
             if (o + 4 > b.Length) return 0;
-            return (b[o] << 21) | (b[o + 1] << 14) | (b[o + 2] << 7) | b[o + 3];
+            return ((b[o] & 0x7F) << 21) | ((b[o + 1] & 0x7F) << 14) | ((b[o + 2] & 0x7F) << 7) | (b[o + 3] & 0x7F);
         }
 
         private static bool TryParseMpegHeader(byte[] data, int o, out int ver, out int layer, out int brIdx, out int srIdx, out int mode)
@@ -296,23 +296,22 @@ namespace XFiles.Metadata
             while (p + 8 <= data.Length)
             {
                 string id = System.Text.Encoding.ASCII.GetString(data, p, 4);
-                int size = Le32(data, p + 4);
+                uint uSize = (uint)Le32(data, p + 4);
                 int body = p + 8;
 
                 if (id == "data")
                 {
                     // The declared size usually exceeds the probe window (real large
                     // files) — only the header matters for duration/bitrate.
-                    if (size < 0) break;
-                    dataSize = size;
+                    dataSize = uSize;
                     break;
                 }
 
-                if (body + size > data.Length) break;
+                if ((long)body + uSize > data.Length) break;
 
                 if (id == "fmt ")
                 {
-                    if (size < 16) break;
+                    if (uSize < 16) break;
                     format = (int)data[body] | ((int)data[body + 1] << 8);
                     short ch = (short)(data[body + 2] | (data[body + 3] << 8));
                     int rate = Le32(data, body + 4);
@@ -327,12 +326,11 @@ namespace XFiles.Metadata
                         format = data[body + 24] | (data[body + 25] << 8);
                     }
                 }
-                else if (id == "data")
-                {
-                    dataSize = size;
-                    break;
-                }
-                p = body + size;
+
+                // RIFF chunks are word-aligned (pad odd sizes by 1 byte)
+                long next = (long)body + uSize + (uSize & 1u);
+                if (next <= p || next > data.Length) break;
+                p = (int)next;
             }
 
             if (format == 3) meta.Codec = "IEEE Float PCM";
@@ -372,7 +370,7 @@ namespace XFiles.Metadata
             int p = 0;
             while (p + 8 <= data.Length)
             {
-                long size = Be32(data, p);
+                long size = Be32u(data, p);
                 string id = System.Text.Encoding.ASCII.GetString(data, p + 4, 4);
                 if (id == type)
                 {
@@ -381,15 +379,18 @@ namespace XFiles.Metadata
                 }
                 if (size == 1)
                 {
+                    if (p + 16 > data.Length) return false;
                     // 64-bit largesize
-                    size = (long)Be64(data, p + 8);
+                    size = Be64(data, p + 8);
                 }
                 else if (size < 8)
                 {
                     return false; // size-to-end (usually the last box); could still match above
                 }
                 if (size <= 0) return false;
-                p += (int)Math.Min(size, int.MaxValue);
+                long next = p + size;
+                if (next <= p || next > data.Length) return false;
+                p = (int)next;
             }
             return false;
         }
@@ -424,7 +425,7 @@ namespace XFiles.Metadata
                 int trakEnd = ParseBoxLength(data, trak);
                 if (trakEnd > data.Length) trakEnd = data.Length;
 
-                ParseTkhd(data, trak, meta);
+                ParseTkhd(data, trak, trakEnd, meta);
 
                 bool video = false, audio = false;
                 string vfc = null, afc = null;
@@ -455,22 +456,25 @@ namespace XFiles.Metadata
         private static int ParseBoxLength(byte[] data, int offset)
         {
             if (offset + 8 > data.Length) return data.Length;
-            long size = Be32(data, offset);
+            long size = Be32u(data, offset);
             if (size == 1)
             {
-                size = (long)Be64(data, offset + 8);
+                if (offset + 16 > data.Length) return data.Length;
+                size = Be64(data, offset + 8);
             }
             if (size < 8) return data.Length;
-            return offset + (int)Math.Min(size, int.MaxValue);
+            long end = offset + size;
+            if (end <= offset || end > data.Length) return data.Length;
+            return (int)end;
         }
 
         /// <summary>Returns the offsets of immediate children of a given box type.</summary>
         private static System.Collections.Generic.IEnumerable<int> Children(byte[] data, int boxOffset, int boxEnd, string type)
         {
             int p = boxOffset + 8;
-            long size = Be32(data, boxOffset);
+            long size = Be32u(data, boxOffset);
             if (size == 1) p = boxOffset + 16;
-            while (p + 8 <= boxEnd)
+            while (p + 8 <= boxEnd && p + 8 <= data.Length)
             {
                 string id = System.Text.Encoding.ASCII.GetString(data, p + 4, 4);
                 int childEnd = ParseBoxLength(data, p);
@@ -516,9 +520,9 @@ namespace XFiles.Metadata
         //   v1: creation(8) modification(8) trackId(4) reserved(4) duration(8)
         //       reserved(8) layer(2) altGroup(2) volume(2) reserved(2) matrix(36) width(4) height(4)
         //       -> 32 + 8 + 36 = width at d+76
-        private static void ParseTkhd(byte[] data, int trakOffset, MediaMetadata meta)
+        private static void ParseTkhd(byte[] data, int trakOffset, int trakEnd, MediaMetadata meta)
         {
-            foreach (var tkhd in Children(data, trakOffset, int.MaxValue, "tkhd"))
+            foreach (var tkhd in Children(data, trakOffset, trakEnd, "tkhd"))
             {
                 if (tkhd + 100 > data.Length) return;
                 int version = data[tkhd + 8];
@@ -542,11 +546,13 @@ namespace XFiles.Metadata
         {
             bool hv = false, ha = false;
             string vf = null, af = null;
-            WalkBoxes(data, trakOffset, trakEnd, stsd =>
+            WalkBoxes(data, trakOffset, trakEnd, box =>
             {
-                if (stsd + 16 > data.Length) return;
-                int entryCount = Be32(data, stsd + 12);
-                int p = stsd + 16;
+                if (box + 16 > data.Length) return;
+                if (data[box + 4] != 's' || data[box + 5] != 't' || data[box + 6] != 's' || data[box + 7] != 'd')
+                    return;
+                int entryCount = Be32(data, box + 12);
+                int p = box + 16;
                 for (int e = 0; e < entryCount && p + 8 <= trakEnd && p + 8 <= data.Length; e++)
                 {
                     string fourcc = System.Text.Encoding.ASCII.GetString(data, p + 4, 4);
@@ -574,10 +580,12 @@ namespace XFiles.Metadata
         // stsz lives at trak -> mdia -> minf -> stbl -> stsz.
         private static void ParseStsz(byte[] data, int trakOffset, int trakEnd, MediaMetadata meta)
         {
-            WalkBoxes(data, trakOffset, trakEnd, stsz =>
+            WalkBoxes(data, trakOffset, trakEnd, box =>
             {
-                if (stsz + 20 > data.Length) return;
-                uint sampleCount = (uint)Be32(data, stsz + 16);
+                if (box + 20 > data.Length) return;
+                if (data[box + 4] != 's' || data[box + 5] != 't' || data[box + 6] != 's' || data[box + 7] != 'z')
+                    return;
+                uint sampleCount = Be32u(data, box + 16);
                 if (meta.DurationMs is long dur && dur > 0 && sampleCount > 1)
                 {
                     double seconds = dur / 1000.0;
@@ -596,7 +604,7 @@ namespace XFiles.Metadata
             visit(boxOffset);
 
             int p = boxOffset + 8;
-            long size = Be32(data, boxOffset);
+            long size = Be32u(data, boxOffset);
             if (size == 1) p = boxOffset + 16;
             while (p + 8 <= boxEnd && p + 8 <= data.Length)
             {
@@ -620,9 +628,9 @@ namespace XFiles.Metadata
             {
                 if (data[i] != 'm' || data[i + 1] != 'o' || data[i + 2] != 'o' || data[i + 3] != 'v')
                     continue;
-                int size = Be32(data, i - 4);
+                uint size = Be32u(data, i - 4);
                 if (size < 8) continue;
-                long end = (long)i - 4 + size;
+                long end = (long)(i - 4) + size;
                 if (end > data.Length) continue;      // extends past the fragment
                 moovOffset = i - 4;
                 return true;
@@ -680,6 +688,11 @@ namespace XFiles.Metadata
             return (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
         }
 
+        private static uint Be32u(byte[] b, int o)
+        {
+            return ((uint)b[o] << 24) | ((uint)b[o + 1] << 16) | ((uint)b[o + 2] << 8) | b[o + 3];
+        }
+
         private static int Le32(byte[] b, int o)
         {
             return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
@@ -711,10 +724,13 @@ namespace XFiles.Metadata
                     return (Le16(data, 6), Le16(data, 8));
                 }
 
-                // BMP: 'BM' magic, DIB header width/height LE at 18/22.
+                // BMP: 'BM' magic, DIB header width/height LE at 18/22 (negative height = top-down DIB).
                 if (data.Length >= 26 && data[0] == 'B' && data[1] == 'M')
                 {
-                    return (Le32(data, 18), Le32(data, 22));
+                    int w = Le32(data, 18);
+                    int h = Math.Abs(Le32(data, 22));
+                    if (w > 0 && h > 0) return (w, h);
+                    return (null, null);
                 }
 
                 // JPEG: walk markers; SOF0..15 (baseline/progressive/etc.) carry W/H.
@@ -725,16 +741,22 @@ namespace XFiles.Metadata
                     {
                         if (data[i] != 0xFF) { i++; continue; }
                         byte marker = data[i + 1];
-                        if (marker == 0xD8 || marker == 0xD9) { i += 2; continue; }
+                        if (marker == 0xD8 || marker == 0xD9 || marker == 0x00 || (marker >= 0xD0 && marker <= 0xD7))
+                        {
+                            i += 2;
+                            continue;
+                        }
                         if ((marker & 0xF0) == 0xE0 || marker == 0x01)
                         {
                             // APPn / TEM: skip length-prefixed
                             int len = (data[i + 2] << 8) | data[i + 3];
+                            if (len < 2) return (null, null);
                             i += 2 + len;
                             continue;
                         }
                         if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC)
                         {
+                            if (i + 8 >= data.Length) return (null, null);
                             int h = (data[i + 5] << 8) | data[i + 6];
                             int w = (data[i + 7] << 8) | data[i + 8];
                             if (w > 0 && h > 0) return (w, h);
@@ -742,6 +764,7 @@ namespace XFiles.Metadata
                         }
                         // Other marker: skip length
                         int seg = (data[i + 2] << 8) | data[i + 3];
+                        if (seg < 2) return (null, null);
                         i += 2 + seg;
                     }
                 }
@@ -764,8 +787,16 @@ namespace XFiles.Metadata
             try
             {
                 long length = new FileInfo(path).Length;
-                byte[] head = ReadFileRange(path, 0, (int)Math.Min(length, (long)TailBytes));
-                byte[] tail = length > TailBytes ? ReadFileRange(path, length - TailBytes, TailBytes) : null;
+                int headLen = (int)Math.Min(length, (long)TailBytes);
+                byte[] head = ReadFileRange(path, 0, headLen);
+                byte[] tail = null;
+                if (length > TailBytes)
+                {
+                    long tailStart = Math.Max((long)headLen, length - TailBytes);
+                    int tailLen = (int)(length - tailStart);
+                    if (tailLen > 0)
+                        tail = ReadFileRange(path, tailStart, tailLen);
+                }
 
                 int count = 0;
                 // Largest /Count in any Pages tree node.
@@ -845,7 +876,7 @@ namespace XFiles.Metadata
                 int byteIdx = (int)(p >> 3);
                 if (byteIdx >= b.Length) break;
                 int bitIdx = 7 - (int)(p & 7);
-                value = (value << 1) | (((b[byteIdx] & 0xFF) >> bitIdx) & 1);
+                value = (value << 1) | (long)(((b[byteIdx] & 0xFF) >> bitIdx) & 1);
             }
             return value;
         }

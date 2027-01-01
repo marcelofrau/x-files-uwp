@@ -159,5 +159,45 @@ namespace XFiles.Tests
             }
             Assert.AreEqual(10, new FileInfo(path).Length);
         }
+
+        [TestMethod]
+        public void Write_InvalidArguments_ThrowExpectedExceptions()
+        {
+            string path = OutPath();
+            using (var s = Win32FileWriteStream.Create(path))
+            {
+                var buf = new byte[16];
+                Assert.ThrowsException<ArgumentNullException>(() => s.Write(null, 0, 4));
+                Assert.ThrowsException<ArgumentOutOfRangeException>(() => s.Write(buf, -1, 4));
+                Assert.ThrowsException<ArgumentOutOfRangeException>(() => s.Write(buf, 0, -1));
+                Assert.ThrowsException<ArgumentException>(() => s.Write(buf, 12, 8));
+                s.Write(buf, 0, 0);
+                Assert.AreEqual(0, s.Position);
+            }
+        }
+
+        [TestMethod]
+        public void Write_DoesNotMutateCallerBuffer_AndPreservesWin32ErrorOnCreateFailure()
+        {
+            byte[] data = Enumerable.Range(0, 128).Select(i => (byte)i).ToArray();
+            byte[] copy = (byte[])data.Clone();
+            string path = OutPath();
+
+            using (var s = Win32FileWriteStream.Create(path, out int okErr))
+            {
+                Assert.IsNotNull(s);
+                Assert.AreEqual(0, okErr);
+                s.Write(data, 0, data.Length);
+            }
+
+            Assert.IsTrue(copy.SequenceEqual(data), "caller buffer must not be mutated");
+            Assert.IsTrue(copy.SequenceEqual(File.ReadAllBytes(path)));
+
+            using (var fail = Win32FileWriteStream.Create(Path.Combine(_dir, "missing", "out.bin"), out int err))
+            {
+                Assert.IsNull(fail);
+                Assert.AreNotEqual(0, err);
+            }
+        }
     }
 }

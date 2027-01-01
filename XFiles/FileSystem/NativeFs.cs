@@ -117,6 +117,18 @@ namespace XFiles.FileSystem
             IntPtr lpSecurityAttributes, uint dwCreationDisposition,
             uint dwFlagsAndAttributes, IntPtr hTemplateFile);
 
+        [DllImport("api-ms-win-core-file-fromapp-l1-1-0.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileFromAppW(string lpExistingFileName, string lpNewFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        [DllImport("api-ms-win-core-file-fromapp-l1-1-0.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool DeleteFileFromAppW(string lpFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool DeleteFileW(string lpFileName);
+
         private const uint FIND_FIRST_EX_LARGE_FETCH = 0x00000002;
         private const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
         private const uint FILE_ATTRIBUTE_NORMAL = 0x80;
@@ -128,6 +140,9 @@ namespace XFiles.FileSystem
         private const uint FILE_SHARE_DELETE = 0x00000004;
         private const uint OPEN_EXISTING = 3;
         private const uint CREATE_ALWAYS = 2;
+        private const uint MOVEFILE_REPLACE_EXISTING = 0x1;
+        private const int ERROR_NO_MORE_FILES = 18;
+        private static readonly long MaxFileTimeUtc = DateTime.MaxValue.ToFileTimeUtc();
 
         private static readonly IntPtr InvalidHandleValue = new IntPtr(-1);
 
@@ -147,6 +162,24 @@ namespace XFiles.FileSystem
         public static string RootKey(string path)
         {
             if (string.IsNullOrEmpty(path)) return string.Empty;
+
+            // Extended-length paths: "\\?\UNC\server\share\..." or "\\?\C:\..."
+            if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            {
+                string unc = @"\\" + path.Substring(8);
+                int idx = unc.IndexOf('\\', 2);
+                if (idx > 0)
+                {
+                    int idx2 = unc.IndexOf('\\', idx + 1);
+                    if (idx2 > 0) return unc.Substring(0, idx2).ToUpperInvariant();
+                    return unc.ToUpperInvariant();
+                }
+                return string.Empty;
+            }
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal) && path.Length >= 6 && path[5] == ':')
+            {
+                return path.Substring(4, 2).ToUpperInvariant() + "\\";
+            }
 
             // "E:\foo\bar" -> "E:\"
             if (path.Length >= 2 && path[1] == ':')
@@ -194,7 +227,7 @@ namespace XFiles.FileSystem
             if (preferred != FsBackend.Unknown) yield return preferred;
             if (preferred != FsBackend.FromApp) yield return FsBackend.FromApp;
             if (preferred != FsBackend.Plain) yield return FsBackend.Plain;
-            yield return FsBackend.WinRt;
+            if (preferred != FsBackend.WinRt) yield return FsBackend.WinRt;
         }
 
         public static string BackendName(FsBackend backend)
@@ -291,16 +324,26 @@ namespace XFiles.FileSystem
                     long size = isDir ? 0 : ((long)findData.nFileSizeHigh << 32) | findData.nFileSizeLow;
                     long fileTime = ((long)findData.ftLastWriteTime.dwHighDateTime << 32)
                                     | (uint)findData.ftLastWriteTime.dwLowDateTime;
+                    DateTime lastWriteUtc = (fileTime > 0 && fileTime <= MaxFileTimeUtc)
+                        ? DateTime.FromFileTimeUtc(fileTime)
+                        : DateTime.MinValue;
 
                     entries.Add(new FsEntry
                     {
                         Name = name,
                         IsDirectory = isDir,
                         Size = size,
-                        LastWriteTimeUtc = DateTime.FromFileTimeUtc(fileTime)
+                        LastWriteTimeUtc = lastWriteUtc
                     });
                 }
                 while (FindNextFileW(hFind, out findData));
+
+                int nextErr = Marshal.GetLastWin32Error();
+                if (nextErr != 0 && nextErr != ERROR_NO_MORE_FILES)
+                {
+                    Log.Warn("NativeFs.TryEnumerateFindFirst: FindNextFileW ended with Win32 error {Error} for '{Pattern}'",
+                        nextErr, pattern);
+                }
             }
             finally
             {
@@ -459,6 +502,112 @@ namespace XFiles.FileSystem
             Log.Verb("NativeFs.OpenReadStream: {Path} via {Backend}", path, BackendName(backend));
             var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle(hFile, ownsHandle: true);
             return new FileStream(handle, FileAccess.Read, bufferSize: 4096, isAsync: false);
+        }
+
+        /// <summary>
+        /// Read up to <paramref name="maxBytes"/> bytes (or entire file when 0)
+        /// via SafeFileHandle + FileStream so short reads advance the offset properly.
+        /// Returns null when the file cannot be opened; returns an empty array for 0-byte files.
+        /// </summary>
+        public static byte[] ReadBytes(string path, long maxBytes = 0)
+        {
+            using (Stream stream = OpenReadStream(path))
+            {
+                if (stream == null) return null;
+
+                long fileSize = stream.Length;
+                long target = (maxBytes > 0 && fileSize > maxBytes) ? maxBytes : fileSize;
+                if (target <= 0) return new byte[0];
+                if (target > int.MaxValue)
+                {
+                    Log.Warn("NativeFs.ReadBytes: file too large ({Size} bytes) for '{Path}'", target, path);
+                    return null;
+                }
+
+                int toRead = (int)target;
+                byte[] buffer = new byte[toRead];
+                int totalRead = 0;
+                while (totalRead < toRead)
+                {
+                    int n = stream.Read(buffer, totalRead, toRead - totalRead);
+                    if (n <= 0) break;
+                    totalRead += n;
+                }
+
+                if (totalRead == toRead) return buffer;
+                byte[] trimmed = new byte[totalRead];
+                Buffer.BlockCopy(buffer, 0, trimmed, 0, totalRead);
+                return trimmed;
+            }
+        }
+
+        /// <summary>
+        /// Write all bytes to <paramref name="path"/> using SafeFileHandle + FileStream
+        /// so partial writes advance the offset properly.
+        /// </summary>
+        public static bool WriteBytes(string path, byte[] data)
+        {
+            if (string.IsNullOrEmpty(path) || data == null) return false;
+
+            IntPtr hFile = OpenFile(path, GENERIC_WRITE, 0, CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL, out FsBackend backend, out int error);
+            if (hFile == InvalidHandleValue)
+            {
+                Log.Warn("NativeFs.WriteBytes: cannot open {Path} for write, Win32 error={Error}", path, error);
+                return false;
+            }
+
+            try
+            {
+                var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle(hFile, ownsHandle: true);
+                using (var fs = new FileStream(handle, FileAccess.Write, bufferSize: 65536, isAsync: false))
+                {
+                    if (data.Length > 0)
+                        fs.Write(data, 0, data.Length);
+                    fs.Flush();
+                }
+                Log.Verb("NativeFs.WriteBytes: wrote {Bytes}B to {Path} via {Backend}",
+                    data.Length, path, BackendName(backend));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("NativeFs.WriteBytes: write failed for '{Path}'", ex, path);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Write all bytes atomically: writes to a sibling temporary file and replaces
+        /// <paramref name="path"/> via MoveFileExW(MOVEFILE_REPLACE_EXISTING).
+        /// Falls back to direct WriteBytes if atomic replace is unsupported on the target volume.
+        /// </summary>
+        public static bool WriteBytesAtomic(string path, byte[] data)
+        {
+            if (string.IsNullOrEmpty(path) || data == null) return false;
+
+            string tempPath = path + ".xfiles-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+            if (!WriteBytes(tempPath, data))
+            {
+                // If creating a sibling temp file fails (e.g. strict permissions on new files),
+                // fall back to overwriting the existing target directly.
+                return WriteBytes(path, data);
+            }
+
+            if (MoveFileExW(tempPath, path, MOVEFILE_REPLACE_EXISTING))
+            {
+                return true;
+            }
+
+            // Fallback when plain MoveFileExW is denied on app-container volumes:
+            // write directly and clean up temp file.
+            int moveErr = Marshal.GetLastWin32Error();
+            Log.Dbg("NativeFs.WriteBytesAtomic: MoveFileExW failed for '{Path}' (err {Err}), falling back to direct write",
+                path, moveErr);
+
+            bool ok = WriteBytes(path, data);
+            try { if (!DeleteFileFromAppW(tempPath)) DeleteFileW(tempPath); } catch { }
+            return ok;
         }
 
         #endregion

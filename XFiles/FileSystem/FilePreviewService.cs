@@ -70,6 +70,7 @@ namespace XFiles.FileSystem
     public static class FilePreviewService
     {
         private const long MaxTextBytes = 256 * 1024; // 256 KB
+        private const int MaxRomHeaderBytes = 0x10200; // 64 KB + 512B copier header (covers SNES HiROM at 0xFFC0/0x101C0 & SMS/GG 0x7FF0)
 
         private static readonly Dictionary<string, string> RomSystemIcons =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -200,7 +201,6 @@ namespace XFiles.FileSystem
                 ".editorconfig", ".prettierrc", ".eslintrc",
                 ".babelrc", ".stylelintrc",
                 // Misc
-                ".webp",
                 ".out", ".err",
                 ".inf", ".dif",
                 ".wxs", ".wxi", ".wixproj",
@@ -382,12 +382,12 @@ namespace XFiles.FileSystem
                     result.Type = FilePreviewType.Unsupported;
                 }
             }
-                catch (Exception ex)
-                {
-                    Log.Warn("FilePreviewService: image decode/bitmap failed", ex);
-                    result.Type = FilePreviewType.Error;
-                    result.ErrorMessage = $"Cannot create image bitmap: {ex.Message}";
-                }
+            catch (Exception ex)
+            {
+                Log.Warn("FilePreviewService.GetPreviewAsync failed for '{Path}'", ex, filePath);
+                result.Type = FilePreviewType.Error;
+                result.ErrorMessage = $"Cannot load preview: {ex.Message}";
+            }
 
             return result;
         }
@@ -490,11 +490,11 @@ namespace XFiles.FileSystem
                         return new ArchivePreviewResult { Preview = result, Status = status };
                     }
 
-                    // Disambiguate .md inside archives: peek first bytes
-                    if (string.Equals(ext, ".md", StringComparison.OrdinalIgnoreCase))
+                    // Disambiguate .md inside archives: peek first bytes only when stream is seekable
+                    if (string.Equals(ext, ".md", StringComparison.OrdinalIgnoreCase) && stream.CanSeek)
                     {
                         byte[] buf = new byte[256];
-                        int read = stream.Read(buf, 0, buf.Length);
+                        int read = await ReadUpToAsync(stream, buf, buf.Length);
                         bool hasNull = false;
                         for (int i = 0; i < read; i++)
                         {
@@ -542,8 +542,7 @@ namespace XFiles.FileSystem
                     {
                         // Chiptune inside an archive (.rsn → .spc): preview as audio.
                         result.Type = FilePreviewType.Audio;
-                        long len = stream.Length;
-                        result.FileSizeBytes = len;
+                        result.FileSizeBytes = entrySize;
                     }
                     else
                     {
@@ -561,12 +560,24 @@ namespace XFiles.FileSystem
 
             return new ArchivePreviewResult { Preview = result, Status = status };
         }
+        private static async Task<int> ReadUpToAsync(Stream stream, byte[] buffer, int maxBytes)
+        {
+            int total = 0;
+            while (total < maxBytes)
+            {
+                int n = await stream.ReadAsync(buffer, total, maxBytes - total);
+                if (n <= 0) break;
+                total += n;
+            }
+            return total;
+        }
+
         private static async Task LoadTextPreviewFromStream(Stream stream, FilePreviewResult result)
         {
             result.Type = FilePreviewType.Text;
 
             byte[] buffer = new byte[MaxTextBytes];
-            int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length);
+            int bytesRead = await ReadUpToAsync(stream, buffer, buffer.Length);
 
             result.IsTruncated = bytesRead == MaxTextBytes;
 
@@ -647,6 +658,7 @@ namespace XFiles.FileSystem
             var dispatcher = CoreApplication.MainView.CoreWindow?.Dispatcher;
             if (dispatcher == null)
             {
+                decoded.Item1.Dispose();
                 result.Type = FilePreviewType.Error;
                 result.ErrorMessage = "Cannot access UI dispatcher for image preview";
                 return;
@@ -761,7 +773,7 @@ namespace XFiles.FileSystem
 
                 result.PdfPageCount = (int)pdfDoc.PageCount;
 
-                var page = pdfDoc.GetPage(0);
+                using (var page = pdfDoc.GetPage(0))
                 using (var pageStream = new InMemoryRandomAccessStream())
                 {
                     await page.RenderToStreamAsync(pageStream);
@@ -811,17 +823,19 @@ namespace XFiles.FileSystem
         /// Lists archive contents (file names + sizes) as text for preview.
         /// Supports zip, 7z, rar via SharpCompress. Limited to 500 entries.
         /// </summary>
-        private static async Task LoadArchivePreviewFromStream(Stream stream, string fileName, FilePreviewResult result)
+        private static Task LoadArchivePreviewFromStream(Stream stream, string fileName, FilePreviewResult result)
         {
             result.Type = FilePreviewType.Text;
             try
             {
                 using (var archive = SharpCompress.Archives.ArchiveFactory.Open(stream))
                 {
-                    var entries = archive.Entries
+                    var probed = archive.Entries
                         .Where(e => !e.IsDirectory)
-                        .Take(500)
+                        .Take(501)
                         .ToList();
+                    bool truncated = probed.Count > 500;
+                    var entries = truncated ? probed.Take(500).ToList() : probed;
 
                     var sb = new StringBuilder();
                     sb.AppendLine($"Contents of {fileName}");
@@ -841,7 +855,7 @@ namespace XFiles.FileSystem
 
                     result.TextContent = sb.ToString();
                     result.FileSizeBytes = totalSize;
-                    result.IsTruncated = entries.Count >= 500;
+                    result.IsTruncated = truncated;
                 }
             }
             catch (Exception ex)
@@ -850,6 +864,7 @@ namespace XFiles.FileSystem
                 result.Type = FilePreviewType.Unsupported;
                 result.TextContent = $"Cannot list archive contents: {ex.Message}";
             }
+            return Task.CompletedTask;
         }
 
         private static bool GetFileSizeWin32(string filePath, out long size)
@@ -1031,7 +1046,7 @@ namespace XFiles.FileSystem
             byte[] headerBytes = await Task.Run(() =>
             {
                 GetFileSizeWin32(filePath, out fileSize);
-                return ReadFileWin32(filePath, 512);
+                return ReadFileWin32(filePath, MaxRomHeaderBytes);
             });
 
             result.FileSizeBytes = fileSize;
@@ -1059,8 +1074,8 @@ namespace XFiles.FileSystem
         {
             result.Type = FilePreviewType.Rom;
 
-            byte[] headerBytes = new byte[512];
-            int bytesRead = await stream.ReadAsync(headerBytes, 0, headerBytes.Length);
+            byte[] headerBytes = new byte[MaxRomHeaderBytes];
+            int bytesRead = await ReadUpToAsync(stream, headerBytes, headerBytes.Length);
 
             if (bytesRead < headerBytes.Length)
             {
@@ -1086,60 +1101,12 @@ namespace XFiles.FileSystem
         }
 
         /// <summary>
-        /// Read file via Win32 CreateFileFromAppW + ReadFile.
+        /// Read file via NativeFs (SafeFileHandle + FileStream).
         /// If maxBytes is 0, reads entire file.
         /// </summary>
         private static byte[] ReadFileWin32(string filePath, long maxBytes)
         {
-            IntPtr hFile = NativeFs.OpenFile(filePath, GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, out FsBackend _, out int err);
-
-            if (hFile == INVALID_HANDLE_VALUE)
-            {
-                Log.Warn("FilePreviewService: OpenFile failed for '{Path}' (error {Error})", filePath, err);
-                return null;
-            }
-
-            try
-            {
-                long fileSize;
-                if (!GetFileSizeEx(hFile, out fileSize))
-                {
-                    Log.Warn("FilePreviewService: GetFileSizeEx failed for '{Path}'", filePath);
-                    return null;
-                }
-
-                long bytesToRead = (maxBytes > 0 && fileSize > maxBytes) ? maxBytes : fileSize;
-                if (bytesToRead <= 0) return new byte[0];
-
-                byte[] buffer = new byte[bytesToRead];
-                uint totalRead = 0;
-
-                while (totalRead < bytesToRead)
-                {
-                    uint bytesRead;
-                    uint chunk = (uint)Math.Min(bytesToRead - totalRead, int.MaxValue);
-
-                    if (!ReadFile(hFile, buffer, chunk, out bytesRead, IntPtr.Zero) || bytesRead == 0)
-                        break;
-
-                    totalRead += bytesRead;
-                }
-
-                if (totalRead < buffer.Length)
-                {
-                    byte[] trimmed = new byte[totalRead];
-                    Array.Copy(buffer, trimmed, totalRead);
-                    return trimmed;
-                }
-
-                return buffer;
-            }
-            finally
-            {
-                CloseHandle(hFile);
-            }
+            return NativeFs.ReadBytes(filePath, maxBytes);
         }
 
             private static readonly Dictionary<string, string> FileTypeLabels =
@@ -1242,12 +1209,15 @@ namespace XFiles.FileSystem
                 {
                     using (var fs = Win32FileStream.OpenRead(filePath))
                     {
-                        byte[] buf = new byte[256];
-                        int read = fs.Read(buf, 0, buf.Length);
-                        for (int i = 0; i < read; i++)
+                        if (fs != null)
                         {
-                            if (buf[i] == 0)
-                                return "Genesis ROM";
+                            byte[] buf = new byte[256];
+                            int read = fs.Read(buf, 0, buf.Length);
+                            for (int i = 0; i < read; i++)
+                            {
+                                if (buf[i] == 0)
+                                    return "Genesis ROM";
+                            }
                         }
                     }
                 }

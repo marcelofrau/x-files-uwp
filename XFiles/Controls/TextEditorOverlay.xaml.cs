@@ -100,11 +100,22 @@ namespace XFiles.Controls
         /// </summary>
         public async void Show(string filePath, XFiles.Services.PortalFileEntry portalEntry)
         {
-            Log.Info("TextEditorOverlay.Show: {Path} portal={Portal}", filePath, portalEntry != null);
+            ShowInternal(filePath, portalEntry, 0, null, null);
+        }
+
+        private async void ShowInternal(string filePath, XFiles.Services.PortalFileEntry portalEntry,
+            long networkLocationId, string networkShare, string networkPath)
+        {
+            Log.Info("TextEditorOverlay.Show: {Path} portal={Portal} network={Network}",
+                filePath, portalEntry != null, networkPath != null);
 
             _filePath = filePath;
             _fileName = System.IO.Path.GetFileName(filePath);
             _portalEntry = portalEntry;
+            _networkLocationId = networkLocationId;
+            _networkShare = networkShare;
+            _networkPath = networkPath;
+            _webViewReady = false;
             // Load file
             var result = await TextEditorService.LoadAsync(filePath);
             if (result == null)
@@ -127,6 +138,7 @@ namespace XFiles.Controls
             string lang = TextEditorService.GetHighlightLang(System.IO.Path.GetExtension(filePath));
             _language = lang;
             string html = BuildEditorHtml(result.Text, lang, _highlightEnabled);
+            EditorWebView.NavigationCompleted -= OnEditorWebViewNavigated;
             EditorWebView.NavigationCompleted += OnEditorWebViewNavigated;
             EditorWebView.NavigateToString(html);
 
@@ -196,12 +208,9 @@ namespace XFiles.Controls
         /// temp cache copy; on Save the local result is uploaded back over SMB via
         /// <see cref="NetworkUploadBack"/>.
         /// </summary>
-        public async void ShowNetwork(string filePath, long locationId, string share, string networkPath)
+        public void ShowNetwork(string filePath, long locationId, string share, string networkPath)
         {
-            _networkLocationId = locationId;
-            _networkShare = share;
-            _networkPath = networkPath;
-            Show(filePath);
+            ShowInternal(filePath, null, locationId, share, networkPath);
         }
 
         /// <summary>
@@ -265,7 +274,14 @@ namespace XFiles.Controls
             }
 
             Visibility = Visibility.Collapsed;
-            EditorWebView.NavigateToString("about:blank");
+            _webViewReady = false;
+            _networkLocationId = 0;
+            _networkShare = null;
+            _networkPath = null;
+            _portalEntry = null;
+            EditorWebView.NavigationCompleted -= OnEditorWebViewNavigated;
+            try { EditorWebView.Navigate(new Uri("about:blank")); }
+            catch (Exception ex) { Log.Warn("TextEditorOverlay.Close: blank nav failed", ex); }
             OnClosed?.Invoke();
         }
 

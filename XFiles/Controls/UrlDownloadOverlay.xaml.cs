@@ -78,7 +78,7 @@ namespace XFiles.Controls
             _webViewReady = false;
             _cts?.Cancel();
             _cts = null;
-            try { DownloadWebView.NavigateToString("about:blank"); }
+            try { DownloadWebView.Navigate(new Uri("about:blank")); }
             catch (Exception ex) { Log.Warn("UrlDownloadOverlay.Close: blank nav failed", ex); }
             Visibility = Visibility.Collapsed;
             OnClosed?.Invoke();

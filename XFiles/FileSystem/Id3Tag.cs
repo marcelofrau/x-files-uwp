@@ -19,54 +19,9 @@ namespace XFiles.FileSystem
 
         private const int MaxTagSize = 2 * 1024 * 1024;
 
-        private const uint GENERIC_READ = 0x80000000;
-        private const uint FILE_SHARE_READ = 0x00000001;
-        private const uint FILE_SHARE_WRITE = 0x00000002;
-        private const uint FILE_SHARE_DELETE = 0x00000004;
-        private const uint OPEN_EXISTING = 3;
-        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
-
-        [DllImport("api-ms-win-core-file-fromapp-l1-1-0.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr CreateFileFromAppW(
-            string lpFileName, uint dwDesiredAccess, uint dwShareMode,
-            IntPtr lpSecurityAttributes, uint dwCreationDisposition,
-            uint dwFlagsAndAttributes, IntPtr hTemplateFile);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer,
-            uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetFileSizeEx(IntPtr hFile, out long lpFileSize);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CloseHandle(IntPtr hObject);
-
         private static byte[] ReadFileBytes(string path, int maxBytes)
         {
-            IntPtr hFile = CreateFileFromAppW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero,
-                OPEN_EXISTING, 0, IntPtr.Zero);
-            if (hFile == INVALID_HANDLE_VALUE) return null;
-            try
-            {
-                long size;
-                if (!GetFileSizeEx(hFile, out size)) return null;
-                int toRead = (int)Math.Min(size, maxBytes);
-                byte[] buf = new byte[toRead];
-                uint totalRead = 0;
-                while (totalRead < toRead)
-                {
-                    uint bytesRead;
-                    if (!ReadFile(hFile, buf, (uint)(toRead - totalRead), out bytesRead, IntPtr.Zero)
-                        || bytesRead == 0) break;
-                    totalRead += bytesRead;
-                }
-                if (totalRead == toRead) return buf;
-                byte[] trimmed = new byte[totalRead];
-                Array.Copy(buf, trimmed, totalRead);
-                return trimmed;
-            }
-            finally { CloseHandle(hFile); }
+            return NativeFs.ReadBytes(path, maxBytes);
         }
 
         /// <summary>

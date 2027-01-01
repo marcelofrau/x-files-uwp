@@ -218,7 +218,7 @@ namespace XFiles.Tests
         }
 
         [TestMethod]
-        public async Task Save_EmptyContent_Succeeds()
+        public async Task Save_EmptyContent_LoadsAsEmptyText()
         {
             string path = Path.Combine(Path.GetTempPath(), $"xfiles_test_{Guid.NewGuid():N}.txt");
             try
@@ -226,9 +226,52 @@ namespace XFiles.Tests
                 bool saved = await TextEditorService.SaveAsync(path, "", LineEndingStyle.LF);
                 Assert.IsTrue(saved);
 
-                // Empty content without BOM → 0-byte file. LoadAsync returns null for 0-byte.
                 var result = await TextEditorService.LoadAsync(path);
-                Assert.IsNull(result);
+                Assert.IsNotNull(result);
+                Assert.AreEqual("", result.Text);
+                Assert.AreEqual(0, result.FileSize);
+                Assert.IsFalse(result.IsBinary);
+                Assert.IsFalse(result.HasBom);
+            }
+            finally { if (File.Exists(path)) File.Delete(path); }
+        }
+
+        [TestMethod]
+        public async Task SaveAndLoad_RoundTrip_CRLF_DoesNotDoubleCR()
+        {
+            string path = Path.Combine(Path.GetTempPath(), $"xfiles_test_{Guid.NewGuid():N}.txt");
+            try
+            {
+                string initial = "line1\r\nline2\r\nline3";
+                File.WriteAllText(path, initial, new UTF8Encoding(false));
+
+                var loaded = await TextEditorService.LoadAsync(path);
+                Assert.IsNotNull(loaded);
+                Assert.AreEqual(LineEndingStyle.CRLF, loaded.LineEnding);
+
+                bool saved = await TextEditorService.SaveAsync(path, loaded.Text, loaded.LineEnding, loaded.HasBom);
+                Assert.IsTrue(saved);
+
+                string raw = File.ReadAllText(path, new UTF8Encoding(false));
+                Assert.AreEqual(initial, raw);
+                Assert.IsFalse(raw.Contains("\r\r\n"), "CRLF save must not double CR into CRCRLF");
+            }
+            finally { if (File.Exists(path)) File.Delete(path); }
+        }
+
+        [TestMethod]
+        public async Task Load_Utf16LeWithoutBom_HasBomIsFalse()
+        {
+            string path = Path.Combine(Path.GetTempPath(), $"xfiles_test_{Guid.NewGuid():N}.txt");
+            try
+            {
+                byte[] bytes = { 0x48, 0x00, 0x69, 0x00 }; // "Hi" UTF-16 LE without BOM
+                File.WriteAllBytes(path, bytes);
+
+                var loaded = await TextEditorService.LoadAsync(path);
+                Assert.IsNotNull(loaded);
+                Assert.AreEqual("UTF-16 LE", loaded.EncodingName);
+                Assert.IsFalse(loaded.HasBom);
             }
             finally { if (File.Exists(path)) File.Delete(path); }
         }

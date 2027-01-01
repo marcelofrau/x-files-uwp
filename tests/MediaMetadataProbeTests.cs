@@ -515,5 +515,76 @@ namespace XFiles.Tests
         {
             Assert.AreEqual(0, MediaMetadataProbe.ProbePdfPageCount("Z:\\missing-" + Guid.NewGuid().ToString("N") + ".pdf"));
         }
+
+        [TestMethod]
+        public void Image_BmpNegativeHeight_AndTruncatedJpegSof_HandledSafely()
+        {
+            var (bw, bh) = MediaMetadataProbe.ProbeImageDimensions(BmpHeader(320, -240));
+            Assert.AreEqual(320, bw);
+            Assert.AreEqual(240, bh);
+
+            // Truncated JPEG SOF0 marker (missing width/height bytes) must not throw
+            byte[] truncJpeg = new byte[] { 0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B };
+            var (jw, jh) = MediaMetadataProbe.ProbeImageDimensions(truncJpeg);
+            Assert.IsNull(jw);
+            Assert.IsNull(jh);
+        }
+
+        [TestMethod]
+        public void Wav_OddSizedChunk_AdvancesWordAlignedToData()
+        {
+            // RIFF + WAVE + JUNK (odd size 3 + 1 pad byte) + fmt (16) + data (176400 bytes = 1s stereo 44.1kHz 16-bit)
+            using (var ms = new MemoryStream())
+            {
+                ms.Write(Encoding.ASCII.GetBytes("RIFF"), 0, 4);
+                ms.Write(Le32(100), 0, 4);
+                ms.Write(Encoding.ASCII.GetBytes("WAVE"), 0, 4);
+
+                ms.Write(Encoding.ASCII.GetBytes("JUNK"), 0, 4);
+                ms.Write(Le32(3), 0, 4);
+                ms.Write(new byte[] { 1, 2, 3, 0 }, 0, 4); // 3 bytes + 1 pad byte
+
+                ms.Write(Encoding.ASCII.GetBytes("fmt "), 0, 4);
+                ms.Write(Le32(16), 0, 4);
+                ms.Write(Le16(1), 0, 2);       // PCM
+                ms.Write(Le16(2), 0, 2);       // Stereo
+                ms.Write(Le32(44100), 0, 4);   // Sample rate
+                ms.Write(Le32(176400), 0, 4);  // Byte rate
+                ms.Write(Le16(4), 0, 2);       // Block align
+                ms.Write(Le16(16), 0, 2);      // Bits/sample
+
+                ms.Write(Encoding.ASCII.GetBytes("data"), 0, 4);
+                ms.Write(Le32(176400), 0, 4);
+
+                var meta = MediaMetadataProbe.Probe(ms.ToArray());
+                Assert.AreEqual("PCM", meta.Codec);
+                Assert.AreEqual(44100, meta.SampleRateHz);
+                Assert.AreEqual(2, meta.Channels);
+                Assert.AreEqual(1000L, meta.DurationMs);
+            }
+        }
+
+        [TestMethod]
+        public void Pdf_Between512KBAnd1MB_DoesNotDoubleCountOverlap()
+        {
+            string path = Path.Combine(Path.GetTempPath(), $"xftest-pdf-mid-{Guid.NewGuid():N}.pdf");
+            try
+            {
+                // 600 KB file with /Type /Page placed in the middle (around 300 KB) —
+                // previously overlapped head (0..512K) and tail (88K..600K) and double-counted.
+                byte[] buf = new byte[600 * 1024];
+                for (int i = 0; i < buf.Length; i++) buf[i] = (byte)' ';
+                byte[] marker = Encoding.ASCII.GetBytes("/Type /Page ");
+                Buffer.BlockCopy(marker, 0, buf, 300 * 1024, marker.Length);
+                File.WriteAllBytes(path, buf);
+
+                int count = MediaMetadataProbe.ProbePdfPageCount(path);
+                Assert.AreEqual(1, count);
+            }
+            finally
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+        }
     }
 }

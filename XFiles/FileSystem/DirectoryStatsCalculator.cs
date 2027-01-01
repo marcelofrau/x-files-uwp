@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Threading;
@@ -37,6 +38,7 @@ namespace XFiles.FileSystem
         private const long ReportEveryEntries = 256;
         private const uint FIND_FIRST_EX_LARGE_FETCH = 0x00000002;
         private const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
+        private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
         private const int INVALID_HANDLE_VALUE = -1;
 
         public enum FINDEX_INFO_LEVELS { FindExInfoStandard = 0 }
@@ -129,84 +131,94 @@ namespace XFiles.FileSystem
             public bool Capped;
         }
 
-        private static void WalkDirectory(string dir, ref DirectoryStatsSnapshot stats, ref ScanContext ctx)
+        private static void WalkDirectory(string rootDir, ref DirectoryStatsSnapshot stats, ref ScanContext ctx)
         {
-            ctx.Token.ThrowIfCancellationRequested();
+            var stack = new Stack<string>();
+            stack.Push(rootDir);
 
-            string pattern = dir + "\\*";
-            IntPtr hFind = FindFirstFileExFromAppW(
-                pattern,
-                FINDEX_INFO_LEVELS.FindExInfoStandard,
-                out WIN32_FIND_DATA findData,
-                FINDEX_SEARCH_OPS.FindExSearchNameMatch,
-                IntPtr.Zero,
-                FIND_FIRST_EX_LARGE_FETCH);
-            if (hFind == new IntPtr(INVALID_HANDLE_VALUE))
+            while (stack.Count > 0)
             {
-                hFind = FindFirstFileExW(
+                ctx.Token.ThrowIfCancellationRequested();
+                if (ctx.MaxEntries != long.MaxValue && ctx.EntriesScanned >= ctx.MaxEntries)
+                {
+                    ctx.Capped = true;
+                    return;
+                }
+
+                string dir = stack.Pop();
+                string pattern = dir + "\\*";
+                IntPtr hFind = FindFirstFileExFromAppW(
                     pattern,
                     FINDEX_INFO_LEVELS.FindExInfoStandard,
-                    out findData,
+                    out WIN32_FIND_DATA findData,
                     FINDEX_SEARCH_OPS.FindExSearchNameMatch,
                     IntPtr.Zero,
                     FIND_FIRST_EX_LARGE_FETCH);
-            }
-
-            if (hFind == new IntPtr(INVALID_HANDLE_VALUE))
-            {
-                return;
-            }
-
-            try
-            {
-                bool first = true;
-                do
+                if (hFind == new IntPtr(INVALID_HANDLE_VALUE))
                 {
-                    if (!first)
+                    hFind = FindFirstFileExW(
+                        pattern,
+                        FINDEX_INFO_LEVELS.FindExInfoStandard,
+                        out findData,
+                        FINDEX_SEARCH_OPS.FindExSearchNameMatch,
+                        IntPtr.Zero,
+                        FIND_FIRST_EX_LARGE_FETCH);
+                }
+
+                if (hFind == new IntPtr(INVALID_HANDLE_VALUE))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    bool first = true;
+                    do
                     {
-                        ctx.Token.ThrowIfCancellationRequested();
-                        if (ctx.MaxEntries != long.MaxValue && ctx.EntriesScanned >= ctx.MaxEntries)
+                        if (!first)
                         {
-                            ctx.Capped = true;
-                            return;
+                            ctx.Token.ThrowIfCancellationRequested();
+                            if (ctx.MaxEntries != long.MaxValue && ctx.EntriesScanned >= ctx.MaxEntries)
+                            {
+                                ctx.Capped = true;
+                                return;
+                            }
+                        }
+                        first = false;
+
+                        string name = findData.cFileName;
+                        if (name == "." || name == "..") continue;
+
+                        ctx.EntriesScanned++;
+                        ctx.PendingSinceReport++;
+
+                        bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                        bool isReparse = (findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                        if (isDir)
+                        {
+                            stats.FolderCount++;
+                            // Never traverse junctions/symlinks to avoid infinite cycles.
+                            if (!isReparse)
+                                stack.Push(dir + "\\" + name);
+                        }
+                        else
+                        {
+                            stats.FileCount++;
+                            stats.TotalBytes += (((long)findData.nFileSizeHigh) << 32) | findData.nFileSizeLow;
+                        }
+
+                        if (ctx.PendingSinceReport >= ReportEveryEntries)
+                        {
+                            ctx.PendingSinceReport = 0;
+                            ReportPartial(stats, ref ctx);
                         }
                     }
-                    first = false;
-
-                    string name = findData.cFileName;
-                    if (name == "." || name == "..") continue;
-
-                    ctx.EntriesScanned++;
-                    ctx.PendingSinceReport++;
-
-                    bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                    if (isDir)
-                    {
-                        stats.FolderCount++;
-                    }
-                    else
-                    {
-                        stats.FileCount++;
-                        stats.TotalBytes += (((long)findData.nFileSizeHigh) << 32) | findData.nFileSizeLow;
-                    }
-
-                    if (ctx.PendingSinceReport >= ReportEveryEntries)
-                    {
-                        ctx.PendingSinceReport = 0;
-                        ReportPartial(stats, ref ctx);
-                    }
-
-                    if (isDir)
-                    {
-                        WalkDirectory(dir + "\\" + name, ref stats, ref ctx);
-                        if (ctx.Capped || stats.Cancelled) return;
-                    }
+                    while (FindNextFileW(hFind, out findData));
                 }
-                while (FindNextFileW(hFind, out findData));
-            }
-            finally
-            {
-                FindClose(hFind);
+                finally
+                {
+                    FindClose(hFind);
+                }
             }
         }
 

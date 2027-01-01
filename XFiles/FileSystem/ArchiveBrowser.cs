@@ -88,7 +88,36 @@ namespace XFiles.FileSystem
 
         public void ClearPassword(string archivePath)
         {
-            SetPassword(archivePath, null);
+            if (string.IsNullOrEmpty(archivePath)) return;
+            lock (_lock)
+            {
+                _passwords.Remove(archivePath);
+                EvictArchiveLocked(archivePath);
+            }
+        }
+
+        private void EvictArchiveLocked(string archivePath)
+        {
+            string pwdPrefix = archivePath + "|pwd:";
+            var keysToRemove = new List<string>();
+            foreach (var key in _archiveCache.Keys)
+            {
+                if (string.Equals(key, archivePath, StringComparison.OrdinalIgnoreCase) ||
+                    key.StartsWith(pwdPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    keysToRemove.Add(key);
+                }
+            }
+
+            foreach (var key in keysToRemove)
+            {
+                if (_archiveCache.TryGetValue(key, out IArchive arch))
+                {
+                    _archiveCache.Remove(key);
+                    _indexCache.Remove(arch);
+                    try { arch.Dispose(); } catch { }
+                }
+            }
         }
 
         /// <summary>
@@ -250,13 +279,11 @@ namespace XFiles.FileSystem
                     ? ""
                     : internalPath.Replace('\\', '/').Trim('/');
 
-                var flat = new List<(string path, bool isDir, long size)>();
-                foreach (var entry in archive.Entries)
+                ArchiveIndex idx = GetOrBuildIndex(archive);
+                var flat = new List<(string path, bool isDir, long size)>(idx.AllEntryPaths.Count);
+                foreach (var item in idx.AllEntryPaths)
                 {
-                    if (string.IsNullOrEmpty(entry.Key)) continue;
-                    string p = entry.Key.Replace('\\', '/').Trim('/');
-                    if (string.IsNullOrEmpty(p)) continue;
-                    flat.Add((p, entry.IsDirectory, (long)entry.Size));
+                    flat.Add((item.path, item.isDir, item.size));
                 }
 
                 var stats = ArchiveSubtreeStats.Compute(flat, normalized);
@@ -290,56 +317,31 @@ namespace XFiles.FileSystem
             try
             {
                 internalPath = NormalizeInternalPath(internalPath);
+                ArchiveIndex idx = GetOrBuildIndex(archive);
                 var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                foreach (var entry in archive.Entries)
+                foreach (string dirPath in idx.AllDirs)
                 {
-                    if (!entry.IsDirectory) continue;
+                    string normalizedDir = dirPath.TrimEnd('/');
+                    string parentDir = GetParentPath(normalizedDir);
+                    string dirName = GetFileName(normalizedDir);
+                    if (string.IsNullOrEmpty(dirName)) continue;
 
-                    string entryPath = entry.Key;
-                    if (string.IsNullOrEmpty(entryPath)) continue;
-
-                    // Normalize
-                    entryPath = entryPath.Replace('\\', '/').Trim('/');
-
-                    // Get parent directory of this directory entry
-                    string parentDir = string.Empty;
-                    int lastSlash = entryPath.LastIndexOf('/');
-                    if (lastSlash >= 0)
-                    {
-                        parentDir = entryPath.Substring(0, lastSlash);
-                    }
-
-                    // Check if this directory is at the requested level
-                    bool matchesPath;
-                    if (string.IsNullOrEmpty(internalPath))
-                    {
-                        matchesPath = string.IsNullOrEmpty(parentDir);
-                    }
-                    else
-                    {
-                        matchesPath = string.Equals(parentDir, internalPath, StringComparison.OrdinalIgnoreCase);
-                    }
+                    bool matchesPath = string.IsNullOrEmpty(internalPath)
+                        ? string.IsNullOrEmpty(parentDir)
+                        : string.Equals(parentDir, internalPath, StringComparison.OrdinalIgnoreCase);
 
                     if (!matchesPath) continue;
-
-                    // Get directory name
-                    string dirName = string.IsNullOrEmpty(parentDir)
-                        ? entryPath
-                        : entryPath.Substring(lastSlash + 1);
-
-                    // Skip if already seen
                     if (!seenDirs.Add(dirName)) continue;
 
                     dirs.Add(new FileEntry
                     {
                         Name = dirName,
                         SizeBytes = 0,
-                        LastModified = entry.LastModifiedTime,
                         IsDirectory = true,
-                        FullPath = $"{archivePath}|{entryPath}",
+                        FullPath = $"{archivePath}|{normalizedDir}",
                         ArchiveRootPath = archivePath,
-                        ArchiveInternalPath = entryPath
+                        ArchiveInternalPath = normalizedDir
                     });
                 }
 
@@ -385,36 +387,49 @@ namespace XFiles.FileSystem
             IArchive archive = GetOrCreateArchive(archivePath, password, out status);
             if (archive == null) return null;
 
-            try
+            lock (_lock)
             {
-                // Normalize path
-                internalEntryPath = internalEntryPath.Replace('\\', '/').Trim('/');
-
-                // Find the entry via cached O(1) index
-                ArchiveIndex idx = GetOrBuildIndex(archive);
-                if (!idx.EntriesByPath.TryGetValue(internalEntryPath, out IArchiveEntry entry) || entry == null)
+                try
                 {
-                    Log.Warn("ArchiveBrowser.OpenEntryStream: entry not found: {Path}", internalEntryPath);
-                    status = ArchiveOpenStatus.Failed;
+                    // Normalize path
+                    internalEntryPath = internalEntryPath.Replace('\\', '/').Trim('/');
+
+                    // Find the entry via cached O(1) index
+                    ArchiveIndex idx = GetOrBuildIndex(archive);
+                    if (!idx.EntriesByPath.TryGetValue(internalEntryPath, out IArchiveEntry entry) || entry == null)
+                    {
+                        Log.Warn("ArchiveBrowser.OpenEntryStream: entry not found: {Path}", internalEntryPath);
+                        status = ArchiveOpenStatus.Failed;
+                        return null;
+                    }
+
+                    Log.Info("ArchiveBrowser.OpenEntryStream: {Path} size={Size}", internalEntryPath, entry.Size);
+                    return entry.OpenEntryStream();
+                }
+                catch (CryptographicException ex)
+                {
+                    // Encrypted entry: the archive opened (names are visible) but the
+                    // content needs the password. Evict any bad password cache entry.
+                    status = ArchiveOpenStatus.PasswordRequired;
+                    if (!string.IsNullOrEmpty(password))
+                    {
+                        string badKey = CacheKey(archivePath, password);
+                        if (_archiveCache.TryGetValue(badKey, out IArchive badArch))
+                        {
+                            _archiveCache.Remove(badKey);
+                            _indexCache.Remove(badArch);
+                            try { badArch.Dispose(); } catch { }
+                        }
+                    }
+                    Log.Dbg("ArchiveBrowser.OpenEntryStream: password required for {Path}: {Error}", internalEntryPath, ex.Message);
                     return null;
                 }
-
-                Log.Info("ArchiveBrowser.OpenEntryStream: {Path} size={Size}", internalEntryPath, entry.Size);
-                return entry.OpenEntryStream();
-            }
-            catch (CryptographicException ex)
-            {
-                // Encrypted entry: the archive opened (names are visible) but the
-                // content needs the password.
-                status = ArchiveOpenStatus.PasswordRequired;
-                Log.Dbg("ArchiveBrowser.OpenEntryStream: password required for {Path}: {Error}", internalEntryPath, ex.Message);
-                return null;
-            }
-            catch (Exception ex)
-            {
-                Log.Dbg("ArchiveBrowser.OpenEntryStream failed: {Error}", ex.Message);
-                if (status == ArchiveOpenStatus.Ok) status = ArchiveOpenStatus.Failed;
-                return null;
+                catch (Exception ex)
+                {
+                    Log.Dbg("ArchiveBrowser.OpenEntryStream failed: {Error}", ex.Message);
+                    if (status == ArchiveOpenStatus.Ok) status = ArchiveOpenStatus.Failed;
+                    return null;
+                }
             }
         }
 
@@ -478,17 +493,26 @@ namespace XFiles.FileSystem
                     return true;
                 }
 
-                if (stream.Length == 0)
-                {
-                    Log.Warn("ArchiveBrowser: archive stream is empty, treating as no entries: {Key}", archiveKey);
-                    try { stream.Dispose(); } catch { }
-                    status = ArchiveOpenStatus.Failed;
-                    return false;
-                }
-
                 try
                 {
+                    if (!stream.CanSeek)
+                    {
+                        Log.Warn("ArchiveBrowser: archive stream is not seekable: {Key}", archiveKey);
+                        try { stream.Dispose(); } catch { }
+                        status = ArchiveOpenStatus.Failed;
+                        return false;
+                    }
+
+                    if (stream.Length == 0)
+                    {
+                        Log.Warn("ArchiveBrowser: archive stream is empty, treating as no entries: {Key}", archiveKey);
+                        try { stream.Dispose(); } catch { }
+                        status = ArchiveOpenStatus.Failed;
+                        return false;
+                    }
+
                     IArchive archive = OpenArchive(stream, password);
+                    VerifyZipPasswordIfNeeded(archive, password);
                     _archiveCache[cacheKey] = archive;
                     Log.Info("ArchiveBrowser: opened archive from stream {Key} ({Size} bytes){Pwd}",
                         archiveKey, stream.Length, string.IsNullOrEmpty(password) ? "" : " [with password]");
@@ -610,6 +634,41 @@ namespace XFiles.FileSystem
             }
         }
 
+        /// <summary>
+        /// ZIP headers are unencrypted, so ArchiveFactory.Open succeeds even with a
+        /// wrong password. Probe the first encrypted entry (1 byte) before caching
+        /// the archive handle or remembering the password in _passwords.
+        /// </summary>
+        private static void VerifyZipPasswordIfNeeded(IArchive archive, string password)
+        {
+            if (archive == null || string.IsNullOrEmpty(password)) return;
+            if (archive.Type != ArchiveType.Zip) return;
+
+            foreach (var entry in archive.Entries)
+            {
+                if (entry.IsDirectory || !entry.IsEncrypted) continue;
+                try
+                {
+                    using (var es = entry.OpenEntryStream())
+                    {
+                        byte[] probe = new byte[1];
+                        es.Read(probe, 0, 1);
+                    }
+                }
+                catch (CryptographicException)
+                {
+                    try { archive.Dispose(); } catch { }
+                    throw;
+                }
+                catch (InvalidFormatException ex)
+                {
+                    try { archive.Dispose(); } catch { }
+                    throw new CryptographicException("Invalid ZIP password: " + ex.Message);
+                }
+                break;
+            }
+        }
+
         private static IArchive OpenArchive(Stream stream, string password)
         {
             if (string.IsNullOrEmpty(password))
@@ -663,6 +722,7 @@ namespace XFiles.FileSystem
 
                     // SharpCompress takes ownership of the stream (reads on demand, not all-at-once)
                     IArchive archive = OpenArchive(stream, effectivePassword);
+                    VerifyZipPasswordIfNeeded(archive, effectivePassword);
 
                     _archiveCache[cacheKey] = archive;
                     if (!string.IsNullOrEmpty(effectivePassword)) _passwords[archivePath] = effectivePassword;

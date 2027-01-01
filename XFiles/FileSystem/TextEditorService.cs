@@ -40,45 +40,10 @@ namespace XFiles.FileSystem
         public const long FullEditMaxBytes = 4 * 1024 * 1024;
         public const int SyncDebounceMs = 50;
 
-        #region P/Invoke
-
-        private const uint GENERIC_READ = 0x80000000;
-        private const uint GENERIC_WRITE = 0x40000000;
-        private const uint FILE_SHARE_READ = 0x00000001;
-        private const uint FILE_SHARE_WRITE = 0x00000002;
-        private const uint FILE_SHARE_DELETE = 0x00000004;
-        private const uint OPEN_EXISTING = 3;
-        private const uint CREATE_ALWAYS = 2;
-        private const uint FILE_ATTRIBUTE_NORMAL = 0x80;
-        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
-
-        [DllImport("api-ms-win-core-file-fromapp-l1-1-0.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr CreateFileFromAppW(
-            string lpFileName, uint dwDesiredAccess, uint dwShareMode,
-            IntPtr lpSecurityAttributes, uint dwCreationDisposition,
-            uint dwFlagsAndAttributes, IntPtr hTemplateFile);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool ReadFile(
-            IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead,
-            out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool WriteFile(
-            IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite,
-            out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetFileSizeEx(IntPtr hFile, out long lpFileSize);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CloseHandle(IntPtr hObject);
-
-        #endregion
-
         /// <summary>
         /// Load a text file for editing. Detects encoding, file tier, line endings.
         /// Returns null on failure (file not found, permission denied, etc).
+        /// Empty (0-byte) files load as empty UTF-8 text.
         /// </summary>
         public static async Task<TextEditorLoadResult> LoadAsync(string filePath)
         {
@@ -87,7 +52,7 @@ namespace XFiles.FileSystem
                 try
                 {
                     byte[] rawBytes = ReadFileWin32(filePath, 0);
-                    if (rawBytes == null || rawBytes.Length == 0)
+                    if (rawBytes == null)
                     {
                         Log.Warn("TextEditorService.Load: cannot read {Path}", filePath);
                         return null;
@@ -101,13 +66,13 @@ namespace XFiles.FileSystem
 
                     Encoding encoding;
                     string encodingName;
-                    EncodingDetector.Detect(rawBytes, out encoding, out encodingName);
+                    bool hasBom;
+                    EncodingDetector.Detect(rawBytes, out encoding, out encodingName, out hasBom);
 
                     string text = encoding.GetString(rawBytes);
 
                     // Strip BOM from text if present
-                    bool hasBom = encoding.GetPreamble().Length > 0;
-                    if (text.Length > 0 && text[0] == '\uFEFF')
+                    if (hasBom && text.Length > 0 && text[0] == '\uFEFF')
                     {
                         text = text.Substring(1);
                     }
@@ -139,7 +104,8 @@ namespace XFiles.FileSystem
 
         /// <summary>
         /// Save text content to file. Writes UTF-8, preserving original BOM presence.
-        /// Converts line endings back to the detected style.
+        /// Normalizes line endings before converting to the requested style so CRLF
+        /// inputs never double-convert into CRCRLF. Writes atomically via temp file + replace.
         /// </summary>
         public static async Task<bool> SaveAsync(string filePath, string content, LineEndingStyle lineEnding = LineEndingStyle.LF, bool writeBom = false)
         {
@@ -147,17 +113,19 @@ namespace XFiles.FileSystem
             {
                 try
                 {
+                    string normalized = (content ?? string.Empty).Replace("\r\n", "\n").Replace("\r", "\n");
+
                     // Convert line endings back to original style
                     if (lineEnding == LineEndingStyle.CRLF)
                     {
-                        content = content.Replace("\n", "\r\n");
+                        normalized = normalized.Replace("\n", "\r\n");
                     }
                     else if (lineEnding == LineEndingStyle.CR)
                     {
-                        content = content.Replace("\n", "\r");
+                        normalized = normalized.Replace("\n", "\r");
                     }
 
-                    byte[] utf8Bytes = Encoding.UTF8.GetBytes(content);
+                    byte[] utf8Bytes = Encoding.UTF8.GetBytes(normalized);
 
                     byte[] output;
                     if (writeBom)
@@ -326,101 +294,20 @@ namespace XFiles.FileSystem
         }
 
         /// <summary>
-        /// Read file via Win32 P/Invoke. If maxBytes is 0, reads entire file.
+        /// Read file via NativeFs (multi-backend fallback + SafeFileHandle FileStream).
+        /// If maxBytes is 0, reads entire file.
         /// </summary>
         private static byte[] ReadFileWin32(string filePath, long maxBytes)
         {
-            IntPtr hFile = CreateFileFromAppW(filePath, GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
-
-            if (hFile == INVALID_HANDLE_VALUE)
-            {
-                int err = Marshal.GetLastWin32Error();
-                Log.Warn("TextEditorService: CreateFileFromAppW failed for '{Path}' (error {Error})", filePath, err);
-                return null;
-            }
-
-            try
-            {
-                long fileSize;
-                if (!GetFileSizeEx(hFile, out fileSize))
-                {
-                    Log.Warn("TextEditorService: GetFileSizeEx failed for '{Path}'", filePath);
-                    return null;
-                }
-
-                long bytesToRead = (maxBytes > 0 && fileSize > maxBytes) ? maxBytes : fileSize;
-                if (bytesToRead <= 0) return new byte[0];
-
-                byte[] buffer = new byte[bytesToRead];
-                uint totalRead = 0;
-
-                while (totalRead < bytesToRead)
-                {
-                    uint bytesRead;
-                    uint chunk = (uint)Math.Min(bytesToRead - totalRead, int.MaxValue);
-
-                    if (!ReadFile(hFile, buffer, chunk, out bytesRead, IntPtr.Zero) || bytesRead == 0)
-                        break;
-
-                    totalRead += bytesRead;
-                }
-
-                if (totalRead < buffer.Length)
-                {
-                    byte[] trimmed = new byte[totalRead];
-                    Array.Copy(buffer, trimmed, totalRead);
-                    return trimmed;
-                }
-
-                return buffer;
-            }
-            finally
-            {
-                CloseHandle(hFile);
-            }
+            return NativeFs.ReadBytes(filePath, maxBytes);
         }
 
         /// <summary>
-        /// Write bytes to file via Win32 P/Invoke. Creates or overwrites.
+        /// Write bytes atomically via NativeFs (temp file + atomic replace, multi-backend fallback).
         /// </summary>
         private static bool WriteFileWin32(string filePath, byte[] data)
         {
-            IntPtr hFile = CreateFileFromAppW(filePath, GENERIC_WRITE, 0,
-                IntPtr.Zero, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
-
-            if (hFile == INVALID_HANDLE_VALUE)
-            {
-                int err = Marshal.GetLastWin32Error();
-                Log.Warn("TextEditorService: CreateFileFromAppW write failed for '{Path}' (error {Error})", filePath, err);
-                return false;
-            }
-
-            try
-            {
-                uint totalWritten = 0;
-                while (totalWritten < data.Length)
-                {
-                    uint bytesToWrite = (uint)Math.Min(data.Length - totalWritten, int.MaxValue);
-                    uint bytesWritten;
-
-                    if (!WriteFile(hFile, data, bytesToWrite, out bytesWritten, IntPtr.Zero) || bytesWritten == 0)
-                    {
-                        int err = Marshal.GetLastWin32Error();
-                        Log.Warn("TextEditorService: WriteFile failed for '{Path}' (error {Error})", filePath, err);
-                        return false;
-                    }
-
-                    totalWritten += bytesWritten;
-                }
-
-                return true;
-            }
-            finally
-            {
-                CloseHandle(hFile);
-            }
+            return NativeFs.WriteBytesAtomic(filePath, data);
         }
 
         #endregion

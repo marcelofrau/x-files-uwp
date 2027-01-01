@@ -18,7 +18,7 @@ namespace XFiles.FileSystem
         private static readonly HashSet<string> ArchiveExtensions =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
-                ".zip", ".7z", ".rar"
+                ".zip", ".7z", ".rar", ".rsn"
             };
 
         #region P/Invoke
@@ -127,9 +127,12 @@ namespace XFiles.FileSystem
 
             // Root scans run on the UI thread and a denied probe costs ~210ms on
             // Xbox, so never probe here. If the background warm hasn't landed
-            // yet, show everything this pass and let the next scan apply the
-            // filter once the cache fills.
-            if (hideInaccessible && visible.Count == 0 && present.Count > 0)
+            // yet (cache empty), show everything this pass and let the next scan
+            // apply the filter once the cache fills.
+            bool cacheEmpty;
+            lock (DriveCacheLock)
+                cacheEmpty = DriveAccessCache.Count == 0;
+            if (hideInaccessible && cacheEmpty && present.Count > 0)
                 visible = present;
 
             WarmDriveProbesAsync();
@@ -305,6 +308,9 @@ namespace XFiles.FileSystem
                         FullPath = fullPath,
                         IsDirectory = item.IsDirectory,
                         SizeBytes = item.Size,
+                        LastModified = item.LastWriteTimeUtc > DateTime.MinValue
+                            ? new DateTimeOffset(item.LastWriteTimeUtc, TimeSpan.Zero)
+                            : (DateTimeOffset?)null,
                         IsArchive = !item.IsDirectory && ArchiveExtensions.Contains(Path.GetExtension(item.Name)),
                         IsChiptune = !item.IsDirectory && Audio.RetroAudioPlayer.IsChiptuneFile(item.Name)
                     };

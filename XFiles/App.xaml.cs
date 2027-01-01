@@ -59,14 +59,26 @@ namespace XFiles
         {
             try
             {
-                var window = Window.Current;
-                if (window == null) return;
-                var rootGrid = window.Content as Grid;
-                var frame = rootGrid?.Children[0] as Frame;
-                if (frame?.Content is Controls.MillerColumnsPage millerPage)
+                var coreWindow = Windows.ApplicationModel.Core.CoreApplication.MainView?.CoreWindow;
+                var dispatcher = coreWindow?.Dispatcher;
+                if (dispatcher == null) return;
+
+                void ShowOnUi()
                 {
-                    millerPage.ShowError(title, description, details);
+                    var window = Window.Current;
+                    var rootGrid = window?.Content as Grid;
+                    if (rootGrid == null || rootGrid.Children.Count == 0) return;
+                    var frame = rootGrid.Children[0] as Frame;
+                    if (frame?.Content is Controls.MillerColumnsPage millerPage)
+                    {
+                        millerPage.ShowError(title, description, details);
+                    }
                 }
+
+                if (dispatcher.HasThreadAccess)
+                    ShowOnUi();
+                else
+                    _ = dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, ShowOnUi);
             }
             catch (Exception ex)
             {
@@ -215,6 +227,16 @@ namespace XFiles
                 catch (Exception ex)
                 {
                     Log.Warn("App: background music startup failed: {Message}", ex.Message);
+                }
+
+                // Subtle tactile UI button sounds (non-blocking, safe fallback if AudioGraph unavailable)
+                try
+                {
+                    _ = Audio.UiSoundService.Instance.InitializeAsync();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("App: UI sound service startup failed: {Message}", ex.Message);
                 }
 
                 // Remove Xbox safe zone (overscan margin) — app fills entire screen

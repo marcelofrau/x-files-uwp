@@ -182,8 +182,11 @@ namespace XFiles.Controls
             _targetPanY += y * speed;
         }
 
+        private int _pageGen;
+
         private async Task LoadBasePageAsync(int pageIndex)
         {
+            int gen = ++_pageGen;
             LoadingRing.IsActive = true;
             FullImage.Source = null;
 
@@ -193,6 +196,7 @@ namespace XFiles.Controls
             var result = await PdfPreviewService.LoadPageAsync(
                 _filePath, pageIndex, _baseRenderWidth);
 
+            if (gen != _pageGen || pageIndex != _currentPage) return;
             LoadingRing.IsActive = false;
 
             if (result.Bitmap != null)
@@ -222,32 +226,40 @@ namespace XFiles.Controls
         {
             if (_upgradePending) return;
             _upgradePending = true;
+            int gen = _pageGen;
+            int page = _currentPage;
 
-            WriteableBitmap highResBitmap;
-            if (_tierCache.TryGetValue(targetTier, out highResBitmap))
+            try
             {
-                FullImage.Source = highResBitmap;
-                _currentTier = targetTier;
+                WriteableBitmap highResBitmap;
+                if (_tierCache.TryGetValue(targetTier, out highResBitmap))
+                {
+                    FullImage.Source = highResBitmap;
+                    _currentTier = targetTier;
+                    Log.Dbg("PdfFullScreenOverlay: tier {From}→{To} (cached), zoom {Zoom:F2}",
+                        _currentTier, targetTier, _zoomLevel);
+                    return;
+                }
+
+                uint renderWidth = (uint)(_baseRenderWidth * targetTier);
+                var result = await PdfPreviewService.LoadPageAsync(
+                    _filePath, page, renderWidth);
+
+                if (gen != _pageGen || page != _currentPage) return;
+
+                if (result.Bitmap != null)
+                {
+                    _tierCache[targetTier] = result.Bitmap;
+                    FullImage.Source = result.Bitmap;
+                    _currentTier = targetTier;
+                    Log.Dbg("PdfFullScreenOverlay: tier {From}→{To} (rendered), zoom {Zoom:F2}",
+                        _currentTier, targetTier, _zoomLevel);
+                }
+            }
+            finally
+            {
                 _upgradePending = false;
-                Log.Dbg("PdfFullScreenOverlay: tier {From}→{To} (cached), zoom {Zoom:F2}",
-                    _currentTier, targetTier, _zoomLevel);
-                return;
             }
-
-            uint renderWidth = (uint)(_baseRenderWidth * targetTier);
-            var result = await PdfPreviewService.LoadPageAsync(
-                _filePath, _currentPage, renderWidth);
-
-            if (result.Bitmap != null)
-            {
-                _tierCache[targetTier] = result.Bitmap;
-                FullImage.Source = result.Bitmap;
-                _currentTier = targetTier;
-                Log.Dbg("PdfFullScreenOverlay: tier {From}→{To} (rendered), zoom {Zoom:F2}",
-                    _currentTier, targetTier, _zoomLevel);
-            }
-
-            _upgradePending = false;
         }
 
         private void ResetZoomPan()
