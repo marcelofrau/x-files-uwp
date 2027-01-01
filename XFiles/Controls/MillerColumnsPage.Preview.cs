@@ -44,6 +44,9 @@ namespace XFiles.Controls
 
         private async Task UpdatePreviewColumnAsync()
         {
+            if (MediaPreview.IsAudioMode && MediaPreview.IsPlayerActive)
+                return;
+
             int uiGen = ++_previewUiGen;
             HideAllPreviewPanels();
             _previewPanelsHidden = false;
@@ -575,10 +578,13 @@ namespace XFiles.Controls
             PreviewTextScroll.Visibility = Visibility.Collapsed;
             PreviewCodeView.Visibility = Visibility.Collapsed;
             PreviewImagePanel.Visibility = Visibility.Collapsed;
-            PreviewMediaPanel.Visibility = Visibility.Collapsed;
-            _mediaLoadTimer.Stop();
-            MediaPreview.Stop();
-            _previewNetworkPath = null;
+            if (!keepMedia)
+            {
+                PreviewMediaPanel.Visibility = Visibility.Collapsed;
+                _mediaLoadTimer.Stop();
+                MediaPreview.Stop();
+                _previewNetworkPath = null;
+            }
             PreviewRomPanel.Visibility = Visibility.Collapsed;
             PreviewErrorPanel.Visibility = Visibility.Collapsed;
             PreviewUnsupportedPanel.Visibility = Visibility.Collapsed;
@@ -1044,7 +1050,23 @@ namespace XFiles.Controls
         private void OnPreviewDebounceTick(object sender, object e)
         {
             _previewDebounceTimer.Stop();
+            if (MediaPreview.IsPlayerActive) return;
             _ = _navigator.OnSelectionChangedAsync();
+        }
+
+        private void ClaimInlineAudioPreview(string title, string fileType)
+        {
+            _previewDebounceTimer.Stop();
+            _mediaLoadTimer.Stop();
+            _pendingMediaPath = null;
+            ++_previewUiGen;
+            PreviewLoading.Visibility = Visibility.Collapsed;
+            _showingCacheProgress = false;
+            HideAllPreviewPanels(keepMedia: true);
+            _previewPanelsHidden = false;
+            PreviewHeader.Text = title;
+            PreviewStatus.Text = fileType;
+            PreviewMediaPanel.Visibility = Visibility.Visible;
         }
 
         private static readonly Windows.UI.Xaml.Media.SolidColorBrush _checkBorderNormal = new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(0x55, 0x93, 0xC4, 0x3C));

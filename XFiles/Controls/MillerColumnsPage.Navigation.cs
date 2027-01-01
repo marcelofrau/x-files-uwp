@@ -39,6 +39,11 @@ namespace XFiles.Controls
         {
             _router = new InputRouter();
 
+            _router.Add(new OverlayHandler(110,
+                () => AppImportDialogControl.IsDialogVisible,
+                (k, r) => true,
+                (k) => { AppImportDialogControl.HandleButton(k); return true; }));
+
             _router.Add(new OverlayHandler(100,
                 () => TextEditorOverlayControl.IsOpen,
                 (k, r) =>
@@ -582,26 +587,11 @@ namespace XFiles.Controls
                 Log.Warn("OnConfirm: no local path for audio {Name}", selected.Name);
                 return;
             }
-            Log.Verb("OnConfirm: audio file — toggling play/pause");
-            _mediaLoadTimer.Stop();
-            _pendingMediaPath = null;
-            if (_isMediaPlayerActive)
-            {
-                MediaPreview.TogglePlayPause();
-            }
-            else if (MediaPreview.IsFileLoaded(path))
-            {
-                MediaPreview.TogglePlayPause();
-                UpdateMediaPlayerFocusUI();
-            }
-            else
-            {
-                Log.Info("OnConfirm: loading+playing audio {Path}", path);
-                MediaPreview.Stop();
+            if (!ReferenceEquals(CurrentList.SelectedItem, selected)) return;
+            ClaimInlineAudioPreview(selected.Name, Path.GetExtension(path).TrimStart('.').ToUpperInvariant());
+            if (!MediaPreview.IsFileLoaded(path))
                 MediaPreview.LoadFile(path);
-                MediaPreview.TogglePlayPause();
-                UpdateMediaPlayerFocusUI();
-            }
+            MediaPreview.TogglePlayPause();
         }
 
         /// <summary>
@@ -612,8 +602,7 @@ namespace XFiles.Controls
             string source = selected.ChiptuneSourcePath ?? selected.FullPath;
             int track = selected.ChiptuneTrackIndex;
             Log.Info("OnConfirm: playing chiptune track {Track} of {Path}", track + 1, source);
-            _mediaLoadTimer.Stop();
-            _pendingMediaPath = null;
+            ClaimInlineAudioPreview(selected.Name, Path.GetExtension(source).TrimStart('.').ToUpperInvariant());
             MediaPreview.LoadChiptuneTrack(source, track);
             MediaPreview.TogglePlayPause();
             UpdateMediaPlayerFocusUI();
@@ -1434,6 +1423,7 @@ namespace XFiles.Controls
 
         private bool IsAnyOverlayVisible =>
             PlaceholderOverlay.Visibility == Visibility.Visible
+            || AppImportDialogControl.IsDialogVisible
             || AboutOverlay.Visibility == Visibility.Visible
             || ErrorOverlay.Visibility == Visibility.Visible
             || InputDialogControl.Visibility == Visibility.Visible
@@ -1459,6 +1449,17 @@ namespace XFiles.Controls
             || UrlDownloadOverlayControl.IsOpen
             || TextEditorOverlayControl.IsOpen
             || _fsPickerVisible;
+
+        internal async Task<bool?> ConfirmAppImportAsync(string message)
+        {
+            if (IsAnyOverlayVisible || IsAnyFullscreen || StartMenuControl.IsOpen || FileActionSheetControl.IsOpen)
+                return null;
+
+            var decision = AppImportDialogControl.ShowShareConsentAsync(message);
+            if (await Task.WhenAny(decision, Task.Delay(TimeSpan.FromSeconds(60))) != decision)
+                AppImportDialogControl.Cancel();
+            return await decision;
+        }
 
         private bool IsAnyFullscreen =>
             ImageFullScreen.IsOpen || PdfFullScreen.IsOpen

@@ -19,6 +19,7 @@ namespace XFiles.Controls
     public sealed partial class AlertDialog : UserControl
     {
         private TaskCompletionSource<bool> _tcs;
+        private bool _isShareConsent;
         public Action OnClosed;
 
         private static class Icons
@@ -69,9 +70,13 @@ namespace XFiles.Controls
             return ShowInternal(message, type, true, yesLabel, noLabel);
         }
 
+        internal Task<bool> ShowShareConsentAsync(string message) =>
+            ShowInternal(message, AlertType.Warning, true, "SHARE", "CANCEL", isShareConsent: true);
+
         private Task<bool> ShowInternal(string message, AlertType type,
-            bool showNoButton, string yesLabel, string noLabel)
+            bool showNoButton, string yesLabel, string noLabel, bool isShareConsent = false)
         {
+            _isShareConsent = isShareConsent;
             MessageText.Text = message;
 
             switch (type)
@@ -107,7 +112,19 @@ namespace XFiles.Controls
             _tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
+            if (isShareConsent)
+            {
+                YesIcon.Source = new Windows.UI.Xaml.Media.Imaging.BitmapImage(
+                    new Uri("ms-appx:///Assets/GamepadButtons/abxy/x.png"));
+                NoButton.Focus(FocusState.Programmatic);
+            }
             return _tcs.Task;
+        }
+
+        private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+        {
+            if (_isShareConsent && e.Key == VirtualKey.GamepadA)
+                e.Handled = true;
         }
 
         private void OnYesClicked(object sender, RoutedEventArgs e)
@@ -126,6 +143,7 @@ namespace XFiles.Controls
             {
                 case VirtualKey.GamepadA:
                 case VirtualKey.Enter:
+                    if (_isShareConsent) break;
                     e.Handled = true;
                     Close(true);
                     break;
@@ -154,6 +172,7 @@ namespace XFiles.Controls
 
         private void Close(bool result)
         {
+            if (!IsDialogVisible) return;
             Log.Dbg("AlertDialog.Close: result={Result}", result);
             Overlay.Visibility = Visibility.Collapsed;
             Visibility = Visibility.Collapsed;
@@ -163,13 +182,21 @@ namespace XFiles.Controls
 
         public bool IsDialogVisible => Visibility == Visibility.Visible;
 
+        internal void Cancel()
+        {
+            if (IsDialogVisible) Close(false);
+        }
+
         public void HandleButton(VirtualKey key)
         {
             switch (key)
             {
                 case VirtualKey.GamepadA:
                 case VirtualKey.Enter:
-                    Close(true);
+                    if (!_isShareConsent) Close(true);
+                    break;
+                case VirtualKey.GamepadX:
+                    if (_isShareConsent) Close(true);
                     break;
                 case VirtualKey.GamepadB:
                 case VirtualKey.Escape:

@@ -12,6 +12,7 @@
     pwsh -NoProfile -File scripts/xbox.ps1 -Action status
     pwsh -NoProfile -File scripts/xbox.ps1 -Action logs -Lines 200
     pwsh -NoProfile -File scripts/xbox.ps1 -Action logs -List
+    pwsh -NoProfile -File scripts/xbox.ps1 -Action probe -ProbeAction settings
     pwsh -NoProfile -File scripts/xbox.ps1 -Action logs -Out logs/xbox-xfiles.log
     pwsh -NoProfile -File scripts/xbox.ps1 -Action launch
     pwsh -NoProfile -File scripts/xbox.ps1 -Action stop
@@ -20,8 +21,10 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('status', 'logs', 'launch', 'stop', 'uninstall', 'liberate')]
+    [ValidateSet('status', 'logs', 'probe', 'launch', 'stop', 'uninstall', 'liberate')]
     [string]$Action = 'status',
+    [ValidateSet('state', 'menu', 'settings', 'app-data', 'select-audio', 'play', 'fullscreen', 'next', 'previous', 'back')]
+    [string]$ProbeAction = 'state',
     [int]$Lines = 150,
     [string]$File = 'xfiles.log',
     [string]$Out = '',
@@ -166,6 +169,39 @@ switch ($Action) {
             } finally {
                 Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
             }
+        }
+    }
+
+    'probe' {
+        $pkg = Get-XFilesPackage
+        if (-not $pkg) { throw 'XFiles.Xbox is not installed on the console.' }
+        $csrfArgs = Get-CsrfArgs
+        $pfnEnc = [Uri]::EscapeDataString($pkg.PackageFullName)
+        $pathEnc = [Uri]::EscapeDataString('\LocalState')
+        $filesUrl = "$base/api/filesystem/apps/file?knownfolderid=LocalAppData&packagefullname=$pfnEnc&path=$pathEnc"
+        $id = [Guid]::NewGuid().ToString('N')
+        $request = [IO.Path]::GetTempFileName()
+        try {
+            @{ id = $id; action = $ProbeAction } | ConvertTo-Json -Compress |
+                Set-Content -LiteralPath $request -Encoding utf8NoBOM
+            $code = & curl.exe -s -k --max-time 8 -w '%{http_code}' @auth @csrfArgs -o NUL `
+                -F "file=@$request;filename=probe-request.json;type=application/json" "$filesUrl&extract=false"
+            if ($code -notmatch '^20[014]$') { throw "Probe upload failed (HTTP $code)." }
+            $deadline = (Get-Date).AddSeconds(25)
+            do {
+                $raw = (& curl.exe -s -k --fail --max-time 3 @auth "$filesUrl&filename=probe-response.json") -join "`n"
+                if ($LASTEXITCODE -eq 0 -and $raw) {
+                    $response = try { $raw | ConvertFrom-Json } catch { $null }
+                    if ($response -and $response.id -eq $id) {
+                        $response | ConvertTo-Json -Compress
+                        return
+                    }
+                }
+                Start-Sleep -Milliseconds 250
+            } while ((Get-Date) -lt $deadline)
+            throw 'Probe did not answer. Check that the Debug build is installed and in the foreground.'
+        } finally {
+            Remove-Item -LiteralPath $request -ErrorAction SilentlyContinue
         }
     }
 

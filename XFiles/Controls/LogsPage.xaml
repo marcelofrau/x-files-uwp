@@ -5,7 +5,7 @@
     Visibility="Collapsed">
 
     <Grid>
-        <Grid x:Name="Overlay" Background="#FF0D1117">
+        <Grid x:Name="Overlay" Background="{StaticResource XFilesBackgroundBrush}">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="0.15*" />
             <ColumnDefinition Width="0.85*" />
@@ -13,8 +13,8 @@
 
         <!-- ═══ Left Sidebar (15%) ═══ -->
         <Border Grid.Column="0"
-                Background="#CC0D1117"
-                BorderBrush="#22FFFFFF"
+                Background="{StaticResource XFilesSurfaceBrush}"
+                BorderBrush="{StaticResource XFilesBorderBrush}"
                 BorderThickness="0,0,1,0">
             <Grid Margin="12,16">
                 <Grid.RowDefinitions>
@@ -26,30 +26,25 @@
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
-                <!-- Log icon -->
-                <Image Grid.Row="0"
-                       Source="ms-appx:///Assets/Views/StartMenu/startmenu-logs-48.png"
-                       Width="64" Height="64"
-                       HorizontalAlignment="Center"
-                       VerticalAlignment="Center" />
+                <StackPanel Grid.Row="0" Spacing="6">
+                    <Image Source="ms-appx:///Assets/Views/StartMenu/startmenu-logs-48.png"
+                           Width="28" Height="28" HorizontalAlignment="Left" />
+                    <TextBlock Text="Logs" Style="{StaticResource AppMenuTitleStyle}"
+                               AutomationProperties.HeadingLevel="Level1" />
+                </StackPanel>
 
                 <!-- Log file name -->
                 <TextBlock x:Name="LogInfoText"
                            Grid.Row="2"
-                           FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                           FontSize="13"
-                           Foreground="#D4D4D4"
+                           Style="{StaticResource AppMenuCaptionStyle}"
+                           Foreground="{StaticResource XFilesForegroundBrush}"
                            TextWrapping="Wrap"
-                           TextAlignment="Center"
                            Text="" />
 
                 <!-- Log level -->
                 <TextBlock x:Name="LogLevelText"
                            Grid.Row="3"
-                           FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                           FontSize="11"
-                           Foreground="#666666"
-                           TextAlignment="Center"
+                           Style="{StaticResource AppMenuCaptionStyle}"
                            Text="" />
 
                 <!-- Status badge -->
@@ -84,9 +79,7 @@
             <TextBlock x:Name="LoadingText"
                        Grid.Row="0"
                        Text="Loading logs..."
-                       Foreground="#666666"
-                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                       FontSize="13"
+                       Style="{StaticResource AppMenuCaptionStyle}"
                        HorizontalAlignment="Center"
                        VerticalAlignment="Center" />
 
@@ -97,9 +90,9 @@
                           HorizontalScrollBarVisibility="Auto"
                           VerticalScrollBarVisibility="Auto">
                 <TextBlock x:Name="LogText"
-                           FontFamily="Consolas"
-                           FontSize="11"
-                           Foreground="#999999"
+                           FontFamily="{StaticResource XFilesMonoFontFamily}"
+                           FontSize="13"
+                           Foreground="{StaticResource XFilesForegroundBrush}"
                            TextWrapping="NoWrap"
                            IsTextSelectionEnabled="True" />
             </ScrollViewer>
@@ -133,7 +126,9 @@
                     Grid.Row="1"
                     HorizontalAlignment="Stretch"
                     VerticalAlignment="Bottom"
-                    Background="#CC0D1117"
+                    Background="{StaticResource XFilesSurfaceBrush}"
+                    BorderBrush="{StaticResource XFilesBorderBrush}"
+                    BorderThickness="0,1,0,0"
                     Padding="16,8">
                 <StackPanel Orientation="Horizontal"
                             HorizontalAlignment="Center">
@@ -142,9 +137,7 @@
                                Width="16" Height="16" Margin="0,0,4,0"
                                VerticalAlignment="Center" />
                         <TextBlock Text="Close"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="11" Foreground="#80FFFFFF"
-                                   Margin="0,3,0,0"
+                                   Style="{StaticResource AppMenuCaptionStyle}"
                                    VerticalAlignment="Center" />
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,0,12,0">
@@ -152,9 +145,7 @@
                                Width="16" Height="16" Margin="0,0,4,0"
                                VerticalAlignment="Center" />
                         <TextBlock Text="Share Log"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="11" Foreground="#80FFFFFF"
-                                   Margin="0,3,0,0"
+                                   Style="{StaticResource AppMenuCaptionStyle}"
                                    VerticalAlignment="Center" />
                     </StackPanel>
                     <TextBlock Text="|"
@@ -167,9 +158,7 @@
                                Width="18" Height="18" Margin="0,0,4,0"
                                VerticalAlignment="Center" />
                         <TextBlock Text="Navigate"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="11" Foreground="#80FFFFFF"
-                                   Margin="0,3,0,0"
+                                   Style="{StaticResource AppMenuCaptionStyle}"
                                    VerticalAlignment="Center" />
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,0,12,0">
@@ -177,9 +166,7 @@
                                Width="18" Height="18" Margin="0,0,4,0"
                                VerticalAlignment="Center" />
                         <TextBlock Text="Scroll"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="11" Foreground="#80FFFFFF"
-                                   Margin="0,3,0,0"
+                                   Style="{StaticResource AppMenuCaptionStyle}"
                                    VerticalAlignment="Center" />
                     </StackPanel>
                     <TextBlock x:Name="FooterStatusText"

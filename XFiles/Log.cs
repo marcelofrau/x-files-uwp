@@ -6,7 +6,8 @@ using System.Runtime.InteropServices;
 using Serilog;
 using Serilog.Core;
 using Serilog.Events;
-using Windows.Storage;
+using XFiles.FileSystem;
+using XFiles.Settings;
 
 namespace XFiles
 {
@@ -19,12 +20,6 @@ namespace XFiles
         private const uint OPEN_EXISTING = 3;
         private const uint FILE_ATTRIBUTE_NORMAL = 128;
         private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
-
-        [DllImport("api-ms-win-core-file-fromapp-l1-1-0.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr CreateFileFromAppW(
-            string fileName, uint desiredAccess, uint shareMode,
-            IntPtr securityAttributes, uint creationDisposition,
-            uint flagsAndAttributes, IntPtr templateFile);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool ReadFile(
@@ -40,15 +35,16 @@ namespace XFiles
         private static Logger _logger;
         private static LoggingLevelSwitch _levelSwitch;
         private static string _currentLogFile;
+        private static string _portableLogsDirectory;
         private const int MaxArchivedSessions = 5;
         private const string ActiveLogFile = "xfiles.log";
+        private const string FileTemplate = "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff} {Level:u3}] {Message:lj}{NewLine}{Exception}";
 
         public static Logger Logger => _logger;
 
         public static void Init()
         {
-            string logsDir = Path.Combine(
-                ApplicationData.Current.LocalFolder.Path, "logs");
+            string logsDir = LocalLogsDirectory;
             Directory.CreateDirectory(logsDir);
 
             ArchivePreviousSession(logsDir);
@@ -58,16 +54,41 @@ namespace XFiles
 
             _levelSwitch = new LoggingLevelSwitch(LogEventLevel.Information);
 
-            _logger = new LoggerConfiguration()
+            var config = new LoggerConfiguration()
                 .MinimumLevel.ControlledBy(_levelSwitch)
                 .WriteTo.Debug(
                     outputTemplate: "[{Timestamp:HH:mm:ss.fff} {Level:u3}] {Message:lj}{NewLine}{Exception}")
-                .WriteTo.File(
-                    _currentLogFile,
-                    outputTemplate: "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff} {Level:u3}] {Message:lj}{NewLine}{Exception}",
-                    shared: true)
-                .CreateLogger();
+                .WriteTo.File(_currentLogFile, outputTemplate: FileTemplate, shared: true);
 
+            Exception portableLogError = null;
+            if (ProfileStorage.PortableRoot != null)
+            {
+                string portableDir = Path.Combine(ProfileStorage.PortableRoot, "logs");
+                try
+                {
+                    if (!Directory.Exists(portableDir))
+                    {
+                        Directory.CreateDirectory(portableDir);
+                        foreach (var archive in Directory.EnumerateFiles(logsDir, "xfiles-*.log*"))
+                            File.Copy(archive, Path.Combine(portableDir, Path.GetFileName(archive)));
+                    }
+                    ArchivePreviousSession(portableDir);
+                    CleanupOldLogs(portableDir);
+                    string path = Path.Combine(portableDir, ActiveLogFile);
+                    using (new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) { }
+                    config.WriteTo.Logger(sub => sub.MinimumLevel.Verbose()
+                        .WriteTo.File(path, outputTemplate: FileTemplate, shared: true));
+                    _portableLogsDirectory = portableDir;
+                }
+                catch (Exception ex)
+                {
+                    portableLogError = ex;
+                }
+            }
+
+            _logger = config.CreateLogger();
+            if (portableLogError != null)
+                Warn("Log.Init: could not mirror logs to the external drive", portableLogError);
             _logger.Information("Log system initialized. File: {File}", _currentLogFile);
         }
 
@@ -197,33 +218,28 @@ namespace XFiles
                 _logger.Error(message, args);
         }
 
-        public static string GetLogsDirectory()
-        {
-            return Path.Combine(ApplicationData.Current.LocalFolder.Path, "logs");
-        }
+        private static string LocalLogsDirectory => Path.Combine(ProfileStorage.LocalRoot, "logs");
+
+        public static string GetLogsDirectory() =>
+            Directory.Exists(_portableLogsDirectory) ? _portableLogsDirectory : LocalLogsDirectory;
 
         public static string GetCurrentLogPath()
         {
+            if (_portableLogsDirectory != null)
+            {
+                string portableFile = Path.Combine(_portableLogsDirectory, ActiveLogFile);
+                if (File.Exists(portableFile)) return portableFile;
+            }
             return _currentLogFile;
-        }
-
-        private static bool Win32FileExists(string path)
-        {
-            IntPtr h = CreateFileFromAppW(path, GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
-            if (h == INVALID_HANDLE_VALUE) return false;
-            CloseHandle(h);
-            return true;
         }
 
         private static string ReadFileWin32(string path)
         {
-            IntPtr hFile = CreateFileFromAppW(path, GENERIC_READ,
+            IntPtr hFile = NativeFs.OpenFile(path, GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, out _, out int error);
             if (hFile == INVALID_HANDLE_VALUE)
-                return $"[Could not open: {Marshal.GetLastWin32Error()}]";
+                return $"[Could not open: {error}]";
 
             try
             {
@@ -252,11 +268,11 @@ namespace XFiles
 
         private static string ReadFileGzWin32(string path)
         {
-            IntPtr hFile = CreateFileFromAppW(path, GENERIC_READ,
+            IntPtr hFile = NativeFs.OpenFile(path, GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, out _, out int error);
             if (hFile == INVALID_HANDLE_VALUE)
-                return $"[Could not open: {Marshal.GetLastWin32Error()}]";
+                return $"[Could not open: {error}]";
 
             try
             {
@@ -291,21 +307,26 @@ namespace XFiles
 
         public static void ClearAllLogs()
         {
+            ClearArchivedLogs(LocalLogsDirectory);
+            if (_portableLogsDirectory != null)
+                ClearArchivedLogs(_portableLogsDirectory);
+        }
+
+        private static void ClearArchivedLogs(string logsDir)
+        {
+            if (!Directory.Exists(logsDir)) return;
             try
             {
-                string logsDir = GetLogsDirectory();
-                if (!Directory.Exists(logsDir)) return;
-                foreach (var f in Directory.GetFiles(logsDir, "xfiles-*.log"))
-                {
-                    try { File.Delete(f); } catch { }
-                }
-                foreach (var f in Directory.GetFiles(logsDir, "xfiles-*.log.gz"))
-                {
-                    try { File.Delete(f); } catch { }
-                }
-                Log.Info("ClearAllLogs: deleted archived log files");
+                foreach (var file in Directory.EnumerateFiles(logsDir, "xfiles-*.log")
+                    .Concat(Directory.EnumerateFiles(logsDir, "xfiles-*.log.gz")))
+                    File.Delete(file);
+                Info("Log.ClearAllLogs: cleared archives in {Path}", logsDir);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Warn("Log.ClearAllLogs: could not clear archives in {Path}", ex, logsDir);
+                throw;
+            }
         }
 
         public static string GetAllLogContent()

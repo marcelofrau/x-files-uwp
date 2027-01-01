@@ -73,7 +73,7 @@ namespace XFiles.Audio
         private int _isProcessing;
         private int _quantumSkipCount;
 
-        private CancellationTokenSource _swapCts;
+        private int _swapRequest;
         private float _decayFactor = 0.85f;
         private float _peakHoldDuration = 1.5f;
         private float _peakDecayFactor = 0.92f;
@@ -192,14 +192,25 @@ namespace XFiles.Audio
         /// (e.g. RemoteStream over an SMB read) whose reads pull data on demand,
         /// so playback starts as soon as the first bytes arrive.
         /// </summary>
-        public async Task PlayRemoteStreamAsync(Windows.Storage.Streams.IRandomAccessStream stream, string mimeType, bool autoPlay = true)
+        public async Task PlayRemoteStreamAsync(IRandomAccessStream stream, string mimeType, bool autoPlay = true,
+            bool reuseGraph = false)
         {
+            int request = Interlocked.Increment(ref _swapRequest);
+            var elapsed = Stopwatch.StartNew();
             Log.Dbg("AudioLevelService.PlayRemoteStreamAsync: requesting _loadLock autoPlay={AutoPlay}", autoPlay);
             await _loadLock.WaitAsync();
             Log.Dbg("AudioLevelService.PlayRemoteStreamAsync: acquired _loadLock");
             try
             {
-                await LoadRemoteStreamCore(stream, mimeType, autoPlay);
+                if (request != _swapRequest)
+                {
+                    DisposeSwapResource(stream);
+                    return;
+                }
+                await LoadRemoteStreamCore(stream, mimeType, autoPlay, reuseGraph, request);
+                if (request == _swapRequest)
+                    Log.Info("AudioLevelService: remote source ready in {Elapsed}ms (playing={Playing})",
+                        elapsed.ElapsedMilliseconds, IsPlaying);
             }
             finally
             {
@@ -208,12 +219,13 @@ namespace XFiles.Audio
             }
         }
 
-        private async Task LoadRemoteStreamCore(Windows.Storage.Streams.IRandomAccessStream stream, string mimeType, bool autoPlay)
+        private async Task LoadRemoteStreamCore(IRandomAccessStream stream, string mimeType, bool autoPlay,
+            bool reuseGraph, int request)
         {
-            if (_isGraphRunning || _graph != null)
+            if (!reuseGraph && _graph != null)
                 StopCore();
             int gen = _loadGeneration;
-            _currentFilePath = "(network stream)";
+            bool IsCurrent() => gen == _loadGeneration && request == _swapRequest;
             Log.Info("AudioLevelService: playing remote stream mime={Mime} autoPlay={AutoPlay} gen={Gen}", mimeType, autoPlay, gen);
 
             MediaSource mediaSource = null;
@@ -223,7 +235,7 @@ namespace XFiles.Audio
                 mediaSource = await Task.Run(() => MediaSource.CreateFromStream(stream, mimeType));
                 Log.Dbg("AudioLevelService: MediaSource.CreateFromStream done");
 
-                if (_loadGeneration != gen)
+                if (!IsCurrent())
                 {
                     Log.Dbg("AudioLevelService: gen changed after CreateFromStream ({Old}→{New}), aborting", gen, _loadGeneration);
                     try { mediaSource?.Dispose(); } catch { }
@@ -231,20 +243,31 @@ namespace XFiles.Audio
                     return;
                 }
                 Log.Dbg("AudioLevelService: CreateGraphCommon start");
-                await CreateGraphCommon(true);
+                if (_graph == null && !await CreateGraphCommon(true))
+                {
+                    DisposeSwapResource(mediaSource);
+                    DisposeSwapResource(stream);
+                    return;
+                }
                 Log.Dbg("AudioLevelService: CreateGraphCommon done");
 
-                if (_loadGeneration != gen)
+                if (!IsCurrent())
                 {
                     Log.Dbg("AudioLevelService: gen changed after CreateGraph ({Old}→{New}), aborting", gen, _loadGeneration);
                     try { mediaSource?.Dispose(); } catch { }
                     try { stream.Dispose(); } catch { }
-                    StopCore();
                     return;
                 }
                 Log.Dbg("AudioLevelService: CreateMediaSourceAudioInputNode start");
                 var nodeResult = await _graph.CreateMediaSourceAudioInputNodeAsync(mediaSource);
                 Log.Dbg("AudioLevelService: CreateMediaSourceAudioInputNode done status={Status}", nodeResult.Status);
+                if (!IsCurrent())
+                {
+                    DisposeSwapResource(nodeResult.Node);
+                    DisposeSwapResource(mediaSource);
+                    DisposeSwapResource(stream);
+                    return;
+                }
                 if (nodeResult.Status != MediaSourceAudioInputNodeCreationStatus.Success)
                 {
                     Log.Warn("AudioLevelService: remote MediaSourceAudioInputNode failed: {Status}", nodeResult.Status);
@@ -255,14 +278,8 @@ namespace XFiles.Audio
                     return;
                 }
 
-                if (_loadGeneration != gen)
-                {
-                    try { nodeResult.Node?.Dispose(); } catch { }
-                    try { mediaSource?.Dispose(); } catch { }
-                    try { stream.Dispose(); } catch { }
-                    StopCore();
-                    return;
-                }
+                ReleaseTrackNodes();
+                _currentFilePath = "(network stream)";
                 _activeMediaSource = mediaSource;
                 _activeRandomStream = stream;
                 _mediaSourceNode = nodeResult.Node;
@@ -281,7 +298,7 @@ namespace XFiles.Audio
                     _isAnalyzing = true;
                     Log.Info("AudioLevelService: IsAnalyzing=true (remote stream)");
 
-                    _graph.Start();
+                    if (!_isGraphRunning) _graph.Start();
                     _isGraphRunning = true;
                     StartDriftMonitor();
                     MediaOpened?.Invoke(this, EventArgs.Empty);
@@ -302,6 +319,7 @@ namespace XFiles.Audio
                     try { mediaSource?.Dispose(); } catch { }
                 if (!ReferenceEquals(_activeRandomStream, stream))
                     try { stream.Dispose(); } catch { }
+                if (!IsCurrent()) return;
                 MediaFailed?.Invoke(this, EventArgs.Empty);
                 StopCore();
             }
@@ -349,8 +367,9 @@ namespace XFiles.Audio
 
         private async Task LoadInternalCore(string filePath, bool createDeviceOutput, bool forceStream = false)
         {
-            if (_isGraphRunning)
-                Stop();
+            if (_graph != null)
+                StopCore();
+            int generation = _loadGeneration;
             _currentFilePath = filePath;
             Log.Info("AudioLevelService: loading {Path}", filePath);
 
@@ -372,6 +391,7 @@ namespace XFiles.Audio
             {
                 Log.Warn("AudioLevelService: GetFileFromPathAsync failed", ex);
             }
+            if (generation != _loadGeneration) return;
 
             if (storageFile == null)
             {
@@ -389,6 +409,7 @@ namespace XFiles.Audio
                 }
             }
 
+            if (generation != _loadGeneration) return;
             if (storageFile != null)
             {
                 await LoadViaStorageFile(storageFile, createDeviceOutput);
@@ -400,8 +421,9 @@ namespace XFiles.Audio
             }
         }
 
-        private async Task CreateGraphCommon(bool createDeviceOutput)
+        private async Task<bool> CreateGraphCommon(bool createDeviceOutput)
         {
+            int generation = _loadGeneration;
             var settings = new AudioGraphSettings(Windows.Media.Render.AudioRenderCategory.GameMedia);
             settings.DesiredSamplesPerQuantum = 4800;
             var graphResult = await AudioGraph.CreateAsync(settings);
@@ -427,15 +449,22 @@ namespace XFiles.Audio
                 localGraph.Dispose();
                 throw new Exception($"Device output node failed: {deviceResult.Status}");
             }
-            _deviceOutputNode = deviceResult.DeviceOutputNode;
-
             // Apply persisted media volume
+            var deviceNode = deviceResult.DeviceOutputNode;
             try
             {
                 int vol = await Settings.XFilesSettings.GetMediaVolumeAsync();
-                _deviceOutputNode.OutgoingGain = vol / 100.0;
+                deviceNode.OutgoingGain = vol / 100.0;
             }
-            catch { }
+            catch (Exception ex) { Log.Warn("AudioLevelService: could not read media volume", ex); }
+
+            if (generation != _loadGeneration)
+            {
+                deviceNode.Dispose();
+                localGraph.Dispose();
+                return false;
+            }
+            _deviceOutputNode = deviceNode;
 
             if (createDeviceOutput)
             {
@@ -452,20 +481,28 @@ namespace XFiles.Audio
 #if AUDIO_ANALYSIS
             StartFftWorker();
 #endif
+            return true;
         }
 
         private async Task LoadViaStorageFile(StorageFile storageFile, bool createDeviceOutput)
         {
+            int generation = _loadGeneration;
+            int request = _swapRequest;
             try
             {
-                await CreateGraphCommon(createDeviceOutput);
+                if (!await CreateGraphCommon(createDeviceOutput)) return;
 
                 var fileResult = await _graph.CreateFileInputNodeAsync(storageFile);
+                if (generation != _loadGeneration || request != _swapRequest)
+                {
+                    fileResult.FileInputNode?.Dispose();
+                    return;
+                }
                 if (fileResult.Status != AudioFileNodeCreationStatus.Success)
                 {
                     Log.Warn("AudioLevelService: file node failed: {Status}", fileResult.Status);
                     MediaFailed?.Invoke(this, EventArgs.Empty);
-                    Stop();
+                    StopCore();
                     return;
                 }
 
@@ -493,13 +530,17 @@ namespace XFiles.Audio
             catch (Exception ex)
             {
                 Log.Warn("AudioLevelService: LoadViaStorageFile failed", ex);
+                if (generation != _loadGeneration || request != _swapRequest) return;
                 MediaFailed?.Invoke(this, EventArgs.Empty);
                 StopCore();
             }
         }
 
-        private async Task LoadViaStream(string filePath, bool createDeviceOutput, string mimeType = "audio/mpeg")
+        private async Task LoadViaStream(string filePath, bool createDeviceOutput, string mimeType = null)
         {
+            mimeType = mimeType ?? AudioFormatMimeType(filePath);
+            int generation = _loadGeneration;
+            int request = _swapRequest;
             FileStream fileStream = null;
             IRandomAccessStream stream = null;
             MediaSource mediaSource = null;
@@ -519,7 +560,13 @@ namespace XFiles.Audio
                 Log.Info("AudioLevelService: stream path mime={Mime} size={Size}MB",
                     mimeType, fileStream.Length / (1024.0 * 1024.0));
 
-                await CreateGraphCommon(createDeviceOutput);
+                if (!await CreateGraphCommon(createDeviceOutput))
+                {
+                    mediaSource.Dispose();
+                    stream.Dispose();
+                    fileStream.Dispose();
+                    return;
+                }
 
                 int wavRate = LogWavHeader(filePath);
                 if (wavRate > 0 && wavRate != _sampleRate)
@@ -529,6 +576,14 @@ namespace XFiles.Audio
                 }
 
                 var nodeResult = await _graph.CreateMediaSourceAudioInputNodeAsync(mediaSource);
+                if (generation != _loadGeneration || request != _swapRequest)
+                {
+                    nodeResult.Node?.Dispose();
+                    mediaSource.Dispose();
+                    stream.Dispose();
+                    fileStream.Dispose();
+                    return;
+                }
                 if (nodeResult.Status != MediaSourceAudioInputNodeCreationStatus.Success)
                 {
                     Log.Warn("AudioLevelService: MediaSourceAudioInputNode failed: {Status}", nodeResult.Status);
@@ -569,6 +624,7 @@ namespace XFiles.Audio
                 if (!ReferenceEquals(_activeMediaSource, mediaSource)) try { mediaSource?.Dispose(); } catch { }
                 if (!ReferenceEquals(_activeRandomStream, stream)) try { stream?.Dispose(); } catch { }
                 if (!ReferenceEquals(_activeFileStream, fileStream)) try { fileStream?.Dispose(); } catch { }
+                if (generation != _loadGeneration || request != _swapRequest) return;
                 MediaFailed?.Invoke(this, EventArgs.Empty);
                 StopCore();
             }
@@ -576,6 +632,7 @@ namespace XFiles.Audio
 
         private void OnFileCompleted(AudioFileInputNode sender, object args)
         {
+            if (!ReferenceEquals(sender, _fileInputNode)) return;
             Log.Info("AudioLevelService: {File} — FileCompleted fired, invoking MediaEnded", _currentFilePath ?? "(null)");
             MediaEnded?.Invoke(this, EventArgs.Empty);
         }
@@ -672,6 +729,8 @@ namespace XFiles.Audio
 
         public void Stop()
         {
+            Interlocked.Increment(ref _swapRequest);
+            _pendingLoadPath = null;
             StopCore();
         }
 
@@ -712,10 +771,6 @@ namespace XFiles.Audio
 
             DisposeActiveMediaResources();
 
-            try { _swapCts?.Cancel(); } catch { }
-            _swapCts?.Dispose();
-            _swapCts = null;
-
             _driftCts?.Cancel();
             _driftCts?.Dispose();
             _driftCts = null;
@@ -752,10 +807,19 @@ namespace XFiles.Audio
             if (string.IsNullOrEmpty(filePath))
                 return;
 
+            int request = Interlocked.Increment(ref _swapRequest);
+            var elapsed = Stopwatch.StartNew();
             await _loadLock.WaitAsync();
             try
             {
-                await SwapSourceCoreAsync(filePath, forceStream);
+                if (request != _swapRequest) return;
+                if (_graph == null)
+                    await LoadInternalCore(filePath, createDeviceOutput: true, forceStream: forceStream);
+                else
+                    await SwapSourceCoreAsync(filePath, forceStream, request);
+                if (request == _swapRequest)
+                    Log.Info("AudioLevelService: track switch completed in {Elapsed}ms (playing={Playing})",
+                        elapsed.ElapsedMilliseconds, IsPlaying);
             }
             finally
             {
@@ -763,150 +827,135 @@ namespace XFiles.Audio
             }
         }
 
-        private async Task SwapSourceCoreAsync(string filePath, bool forceStream)
+        private async Task SwapSourceCoreAsync(string filePath, bool forceStream, int request)
         {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            _swapCts?.Cancel();
-            _swapCts?.Dispose();
-            _swapCts = new CancellationTokenSource();
-
-            if (_graph == null)
-            {
-                await LoadInternalCore(filePath, createDeviceOutput: true, forceStream: forceStream);
-                return;
-            }
-
-            _currentFilePath = filePath;
+            var graph = _graph;
+            bool IsCurrent() => request == _swapRequest && ReferenceEquals(graph, _graph);
             Log.Info("AudioLevelService: swapping source to {Path}", filePath);
-
-            if (_isGraphRunning)
-            {
-                try { _graph.Stop(); } catch { }
-                Interlocked.Exchange(ref _isProcessing, 0);
-                _isGraphRunning = false;
-            }
-
-            if (_fileInputNode != null)
-            {
-                try
-                {
-                    _fileInputNode.FileCompleted -= OnFileCompleted;
-                    _fileInputNode.RemoveOutgoingConnection(_deviceOutputNode);
-                    _fileInputNode.RemoveOutgoingConnection(_frameOutputNode);
-                    _fileInputNode.Stop();
-                    _fileInputNode.Dispose();
-                }
-                catch { }
-                _fileInputNode = null;
-            }
-            if (_mediaSourceNode != null)
-            {
-                try
-                {
-                    _mediaSourceNode.RemoveOutgoingConnection(_deviceOutputNode);
-                    _mediaSourceNode.RemoveOutgoingConnection(_frameOutputNode);
-                    _mediaSourceNode.Stop();
-                    _mediaSourceNode.Dispose();
-                }
-                catch { }
-                _mediaSourceNode = null;
-            }
-            DisposeActiveMediaResources();
-
+            AudioFileInputNode fileNode = null;
+            MediaSourceAudioInputNode streamNode = null;
             FileStream fileStream = null;
             IRandomAccessStream randomStream = null;
             MediaSource mediaSource = null;
             try
             {
-                filePath = XFiles.Audio.RetroAudioPlayer.ResolveChiptuneWavPath(filePath);
-                fileStream = new FileStream(filePath,
-                    FileMode.Open, FileAccess.Read,
-                    FileShare.Read | FileShare.Write | FileShare.Delete,
-                    1048576, true);
-                randomStream = fileStream.AsRandomAccessStream();
-                mediaSource = MediaSource.CreateFromStream(
-                    randomStream, forceStream ? "audio/wav" : "audio/mpeg");
-                var nodeResult = await _graph.CreateMediaSourceAudioInputNodeAsync(mediaSource);
-                if (nodeResult.Status == MediaSourceAudioInputNodeCreationStatus.Success)
+                if (!forceStream)
                 {
-                    _activeMediaSource = mediaSource;
-                    _activeRandomStream = randomStream;
-                    _activeFileStream = fileStream;
-                    _mediaSourceNode = nodeResult.Node;
-                    _mediaSourceNode.AddOutgoingConnection(_deviceOutputNode);
-                    _mediaSourceNode.AddOutgoingConnection(_frameOutputNode);
-                    _mediaSourceNode.Start();
+                    try
+                    {
+                        var storageFile = await StorageFile.GetFileFromPathAsync(filePath);
+                        if (!IsCurrent()) return;
+                        var result = await graph.CreateFileInputNodeAsync(storageFile);
+                        if (result.Status == AudioFileNodeCreationStatus.Success)
+                            fileNode = result.FileInputNode;
+                        else
+                            Log.Dbg("AudioLevelService: file node unavailable ({Status}), trying stream", result.Status);
+                    }
+                    catch (Exception ex) { Log.Dbg("AudioLevelService: file node unavailable, trying stream: {Error}", ex.Message); }
+                    if (!IsCurrent()) return;
                 }
-                else
+
+                if (fileNode == null)
                 {
-                    Log.Warn("AudioLevelService: SwapSource stream node failed ({Status}) — falling back to file node", nodeResult.Status);
-                    try { mediaSource.Dispose(); } catch { }
-                    try { randomStream.Dispose(); } catch { }
-                    try { fileStream.Dispose(); } catch { }
+                    string actualPath = RetroAudioPlayer.ResolveChiptuneWavPath(filePath);
+                    fileStream = await Task.Run(() => new FileStream(actualPath, FileMode.Open, FileAccess.Read,
+                        FileShare.Read | FileShare.Write | FileShare.Delete, 65536, true));
+                    if (!IsCurrent()) return;
+                    randomStream = fileStream.AsRandomAccessStream();
+                    mediaSource = MediaSource.CreateFromStream(randomStream,
+                        forceStream ? "audio/wav" : AudioFormatMimeType(filePath));
+                    var result = await graph.CreateMediaSourceAudioInputNodeAsync(mediaSource);
+                    if (result.Status != MediaSourceAudioInputNodeCreationStatus.Success)
+                        throw new IOException($"Audio stream node failed: {result.Status}");
+                    streamNode = result.Node;
+                }
 
-                    // Fallback: StorageFile + file input node (rare).
-                    StorageFile storageFile = null;
-                    try { storageFile = await StorageFile.GetFileFromPathAsync(filePath); }
-                    catch { }
+                if (!IsCurrent()) return;
 
-                    if (storageFile == null)
-                    {
-                        try
-                        {
-                            string dir = Path.GetDirectoryName(filePath);
-                            string name = Path.GetFileName(filePath);
-                            var folder = await StorageFolder.GetFolderFromPathAsync(dir);
-                            storageFile = await folder.GetFileAsync(name);
-                        }
-                        catch { }
-                    }
+                // Keep the old track connected until the replacement node is ready.
+                ReleaseTrackNodes();
+                _remoteStreamNode = false;
 
-                    if (storageFile == null)
-                    {
-                        Log.Warn("AudioLevelService: SwapSource file fallback — could not resolve {Path}", filePath);
-                        MediaFailed?.Invoke(this, EventArgs.Empty);
-                        StopCore();
-                        return;
-                    }
-
-                    var fileResult = await _graph.CreateFileInputNodeAsync(storageFile);
-                    if (fileResult.Status != AudioFileNodeCreationStatus.Success)
-                    {
-                        Log.Warn("AudioLevelService: SwapSource file node failed: {Status}", fileResult.Status);
-                        MediaFailed?.Invoke(this, EventArgs.Empty);
-                        StopCore();
-                        return;
-                    }
-                    _fileInputNode = fileResult.FileInputNode;
+                if (fileNode != null)
+                {
+                    _fileInputNode = fileNode;
+                    fileNode = null;
                     _fileInputNode.FileCompleted += OnFileCompleted;
                     _fileInputNode.AddOutgoingConnection(_deviceOutputNode);
                     _fileInputNode.AddOutgoingConnection(_frameOutputNode);
                     _fileInputNode.Start();
                 }
-            }
-            catch (Exception ex)
-            {
-                Log.Warn("AudioLevelService: SwapSource failed", ex);
-                if (!ReferenceEquals(_activeMediaSource, mediaSource)) try { mediaSource?.Dispose(); } catch { }
-                if (!ReferenceEquals(_activeRandomStream, randomStream)) try { randomStream?.Dispose(); } catch { }
-                if (!ReferenceEquals(_activeFileStream, fileStream)) try { fileStream?.Dispose(); } catch { }
-                MediaFailed?.Invoke(this, EventArgs.Empty);
-                StopCore();
-                return;
-            }
+                else
+                {
+                    _mediaSourceNode = streamNode;
+                    streamNode = null;
+                    _activeMediaSource = mediaSource;
+                    mediaSource = null;
+                    _activeRandomStream = randomStream;
+                    randomStream = null;
+                    _activeFileStream = fileStream;
+                    fileStream = null;
+                    _mediaSourceNode.AddOutgoingConnection(_deviceOutputNode);
+                    _mediaSourceNode.AddOutgoingConnection(_frameOutputNode);
+                    _mediaSourceNode.Start();
+                }
 
-            try
-            {
-                _graph.Start();
+                _currentFilePath = filePath;
+                _isAnalyzing = true;
+                if (!_isGraphRunning) graph.Start();
                 _isGraphRunning = true;
                 StartDriftMonitor();
                 MediaOpened?.Invoke(this, EventArgs.Empty);
-                Log.Info("AudioLevelService: SwapSource done in {Elapsed}ms", sw.ElapsedMilliseconds);
             }
             catch (Exception ex)
             {
-                Log.Warn("AudioLevelService: SwapSource post-startup failed", ex);
-                StopCore();
+                if (IsCurrent())
+                {
+                    Log.Warn("AudioLevelService: SwapSource failed", ex);
+                    StopCore();
+                    MediaFailed?.Invoke(this, EventArgs.Empty);
+                }
+            }
+            finally
+            {
+                DisposeSwapResource(fileNode);
+                DisposeSwapResource(streamNode);
+                DisposeSwapResource(mediaSource);
+                DisposeSwapResource(randomStream);
+                DisposeSwapResource(fileStream);
+            }
+        }
+
+        private void ReleaseTrackNodes()
+        {
+            var previousFile = _fileInputNode;
+            var previousStream = _mediaSourceNode;
+            _fileInputNode = null;
+            _mediaSourceNode = null;
+            if (previousFile != null) previousFile.FileCompleted -= OnFileCompleted;
+            DisposeSwapResource(previousFile);
+            DisposeSwapResource(previousStream);
+            DisposeActiveMediaResources();
+        }
+
+        private static void DisposeSwapResource(IDisposable resource)
+        {
+            try { resource?.Dispose(); }
+            catch (Exception ex) { Log.Warn("AudioLevelService: audio source cleanup failed", ex); }
+        }
+
+        internal static string AudioFormatMimeType(string path)
+        {
+            switch (Path.GetExtension(path)?.ToLowerInvariant())
+            {
+                case ".wav": return "audio/wav";
+                case ".flac": return "audio/flac";
+                case ".ogg": case ".oga": return "audio/ogg";
+                case ".opus": return "audio/opus";
+                case ".m4a": return "audio/mp4";
+                case ".aac": return "audio/aac";
+                case ".wma": return "audio/x-ms-wma";
+                default: return "audio/mpeg";
             }
         }
 

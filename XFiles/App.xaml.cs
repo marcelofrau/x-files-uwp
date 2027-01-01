@@ -2,6 +2,9 @@ using System;
 using System.Threading.Tasks;
 using Windows.ApplicationModel;
 using Windows.ApplicationModel.Activation;
+using Windows.ApplicationModel.Core;
+using Windows.Foundation.Collections;
+using Windows.UI.Core;
 using Windows.UI.ViewManagement;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
@@ -18,6 +21,7 @@ namespace XFiles
     {
         public static GamepadInputService GamepadInput { get; private set; }
         private Windows.Media.Playback.MediaPlayer _bootChimePlayer;
+        private Task<Frame> _initialization;
 
         public App()
         {
@@ -88,9 +92,67 @@ namespace XFiles
 
         protected override async void OnLaunched(LaunchActivatedEventArgs e)
         {
-            Log.Init();
-            Log.Info("App.OnLaunched — PrelaunchActivated={Prelaunch}, PreviousState={State}",
-                e.PrelaunchActivated, e.PreviousExecutionState);
+            Log.Dbg("App.OnLaunched: prelaunch={Prelaunch}", e.PrelaunchActivated);
+            await ShowWindowAsync(e.PreviousExecutionState, e.PrelaunchActivated, showSplash: true);
+        }
+
+        protected override async void OnActivated(IActivatedEventArgs args)
+        {
+            if (!(args is ProtocolForResultsActivatedEventArgs import))
+            {
+                base.OnActivated(args);
+                return;
+            }
+
+            try
+            {
+                // LaunchUriForResults can invoke activation off the UI thread.
+                var dispatcher = CoreApplication.MainView.CoreWindow.Dispatcher;
+                if (dispatcher.HasThreadAccess)
+                    await HandleImportAsync(import);
+                else
+                    await dispatcher.RunAsync(CoreDispatcherPriority.Normal, async () => await HandleImportAsync(import));
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("App.OnActivated: could not dispatch import request ({ErrorType})", ex.GetType().Name);
+                CompleteImport(import, Services.AppImportService.Result("error"));
+            }
+        }
+
+        private async Task HandleImportAsync(ProtocolForResultsActivatedEventArgs import)
+        {
+            ValueSet result;
+            try
+            {
+                result = await Services.AppImportService.ExportAsync(import, async message =>
+                {
+                    var page = await ShowWindowAsync(import.PreviousExecutionState, prelaunch: false, showSplash: false);
+                    return page == null ? null : await page.ConfirmAppImportAsync(message);
+                });
+            }
+            catch (Exception ex)
+            {
+                // Do not log protocol inputs, serialized results, or vault exceptions.
+                Log.Warn("App.HandleImportAsync: import failed ({ErrorType})", ex.GetType().Name);
+                result = Services.AppImportService.Result("error");
+            }
+            CompleteImport(import, result);
+        }
+
+        private static void CompleteImport(ProtocolForResultsActivatedEventArgs import, ValueSet result)
+        {
+            try { import.ProtocolForResultsOperation.ReportCompleted(result); }
+            catch (Exception ex)
+            {
+                Log.Warn("App.CompleteImport: could not return import result ({ErrorType})", ex.GetType().Name);
+            }
+        }
+
+        private async Task<Frame> InitializeWindowAsync(ApplicationExecutionState previousState)
+        {
+            await Settings.ProfileStorage.InitializeAsync();
+            Log.Info("App.InitializeWindow: previous state={State}", previousState);
 
             // Load persisted log level from SQLite
             try
@@ -171,49 +233,53 @@ namespace XFiles
                 Log.Warn("App: portal startup failed: {Message}", ex.Message);
             }
 
-            Frame rootFrame = Window.Current.Content as Frame;
+            var rootFrame = new Frame();
+            rootFrame.NavigationFailed += OnNavigationFailed;
+            rootFrame.Navigated += OnRootFrameNavigated;
 
-            if (rootFrame == null)
+            if (previousState == ApplicationExecutionState.Terminated)
             {
-                Log.Dbg("Creating root Frame");
-                rootFrame = new Frame();
-                rootFrame.NavigationFailed += OnNavigationFailed;
-                rootFrame.Navigated += OnRootFrameNavigated;
-
-                if (e.PreviousExecutionState == ApplicationExecutionState.Terminated)
-                {
-                    Log.Warn("Restoring from Terminated state (TODO: persist/restore navigation)");
-                }
-
-                var rootGrid = new Grid();
-                rootGrid.Children.Add(rootFrame);
-                Window.Current.Content = rootGrid;
-                Window.Current.CoreWindow.PointerCursor = null;
+                Log.Warn("Restoring from Terminated state (TODO: persist/restore navigation)");
             }
 
-            if (e.PrelaunchActivated == false)
+            var rootGrid = new Grid();
+            rootGrid.Children.Add(rootFrame);
+            Window.Current.Content = rootGrid;
+            Window.Current.CoreWindow.PointerCursor = null;
+            return rootFrame;
+        }
+
+        private async Task<MillerColumnsPage> ShowWindowAsync(ApplicationExecutionState previousState, bool prelaunch,
+            bool showSplash)
+        {
+            var rootFrame = await (_initialization ?? (_initialization = InitializeWindowAsync(previousState)));
+            if (prelaunch)
             {
-                if (rootFrame.Content == null)
+                Log.Info("Prelaunch — skipping UI");
+                return null;
+            }
+
+            bool firstNavigation = rootFrame.Content == null;
+            if (firstNavigation)
+            {
+                Log.Info("Starting GamepadInputService");
+                GamepadInput = new GamepadInputService();
+                GamepadInput.ControllerConnectedChanged += (s, connected) =>
                 {
-                    Log.Info("Starting GamepadInputService");
-                    GamepadInput = new GamepadInputService();
-                    GamepadInput.ControllerConnectedChanged += (s, connected) =>
-                    {
-                        Log.Info("Controller {Status}", connected ? "connected" : "disconnected");
-                    };
-                    GamepadInput.Start();
+                    Log.Info("Controller {Status}", connected ? "connected" : "disconnected");
+                };
+                GamepadInput.Start();
+                rootFrame.Navigate(typeof(MillerColumnsPage));
+            }
 
-                    Log.Info("Navigating to MillerColumnsPage");
-                    rootFrame.Navigate(typeof(Controls.MillerColumnsPage));
-                }
-                Window.Current.Activate();
-                Window.Current.CoreWindow.PointerCursor = null;
+            Window.Current.Activate();
+            Window.Current.CoreWindow.PointerCursor = null;
 
-                // Custom splash overlay
-                ShowSplashOverlay(Window.Current.Content as Grid);
-
-                // Play Mac boot chime
-                Task chimeDone = PlayBootChime();
+            if (firstNavigation)
+            {
+                if (showSplash)
+                    ShowSplashOverlay(Window.Current.Content as Grid);
+                Task chimeDone = showSplash ? PlayBootChime() : null;
 
                 // Background music: read settings and start looping playback (if the
                 // feature is enabled) without delaying first paint. Fired after the
@@ -251,10 +317,7 @@ namespace XFiles
 
                 Log.Info("Window activated");
             }
-            else
-            {
-                Log.Info("Prelaunch — skipping UI");
-            }
+            return rootFrame.Content as MillerColumnsPage;
         }
 
         private void OnRootFrameNavigated(object sender, NavigationEventArgs e)

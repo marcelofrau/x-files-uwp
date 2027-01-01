@@ -338,15 +338,19 @@ namespace XFiles.Controls
         /// </summary>
         public async Task LoadRemoteAudio(
             Windows.Storage.Streams.IRandomAccessStream stream, string mimeType, string title, bool autoPlay = false,
-            Func<System.IO.Stream> id3StreamFactory = null)
+            Func<System.IO.Stream> id3StreamFactory = null, bool reuseGraph = false,
+            string networkShare = null, string networkPath = null)
         {
             if (stream == null) return;
-            Stop();
+            reuseGraph = reuseGraph && _ownsAudioService && _isAudioMode;
+            if (!reuseGraph) Stop();
             ResetProgressUi();
             Log.Dbg("MediaPreviewControl.LoadRemoteAudio: enter mime={Mime}", mimeType);
             _currentRemoteStream = stream as IDisposable;
+            SetNetworkContext(networkShare, networkPath);
 
             _isAudioMode = true;
+            _hasEnded = false;
             _currentFilePath = null;
             _currentMetadataKey = title;
             _currentSourceUri = null;
@@ -375,15 +379,19 @@ namespace XFiles.Controls
             VuMeter.AttachService(AudioLevelService.Instance);
 #endif
             _ownsAudioService = true;
+            _isPlaying = autoPlay;
+            _progressTimer.Stop();
+            SetLoadingState(autoPlay);
             UpdatePlayPauseIcon();
             Visibility = Visibility.Visible;
-
-            if (id3StreamFactory != null)
-                _ = LoadMetadataAsync(title, id3StreamFactory);
+            if (autoPlay) PlayerStateChanged?.Invoke(this, EventArgs.Empty);
+            int gen = _loadGeneration;
 
             Log.Dbg("MediaPreviewControl.LoadRemoteAudio: calling PlayRemoteStreamAsync autoPlay={AutoPlay} streamType={StreamType}",
                 autoPlay, stream?.GetType().Name ?? "null");
-            await AudioLevelService.Instance.PlayRemoteStreamAsync(stream, mimeType, autoPlay: autoPlay);
+            await AudioLevelService.Instance.PlayRemoteStreamAsync(stream, mimeType, autoPlay: autoPlay, reuseGraph: reuseGraph);
+            if (gen == _loadGeneration && id3StreamFactory != null)
+                _ = LoadMetadataAsync(title, id3StreamFactory);
             Log.Dbg("MediaPreviewControl.LoadRemoteAudio: PlayRemoteStreamAsync returned");
         }
 
@@ -450,66 +458,34 @@ namespace XFiles.Controls
             return name;
         }
 
-        public void LoadNextTrack(string filePath)
+        public void PlayNextAudioTrack(string filePath, int? subsong = null)
         {
             if (string.IsNullOrEmpty(filePath)) return;
-
-            // Multi-track chiptune: advance to the next subsong of the same source.
-            if (_chiptuneSource != null && _chiptuneTrackCount > 1 &&
-                string.Equals(_chiptuneSource, filePath, StringComparison.OrdinalIgnoreCase))
+            if (subsong.HasValue || RetroAudioPlayer.IsChiptuneFile(filePath))
             {
-                int next = (_chiptuneTrack + 1) % _chiptuneTrackCount;
-                Log.Info("MediaPreviewControl: chiptune next track {Next}/{Count} of {Path}", next + 1, _chiptuneTrackCount, filePath);
-                LoadChiptuneTrack(_chiptuneSource, next);
+                _metadataCts?.Cancel();
+                _currentMetadataKey = null;
+                LoadChiptuneTrack(filePath, subsong ?? 0);
+                BeginPlaybackLoad(replacePending: true);
                 return;
             }
 
-            string ext = Path.GetExtension(filePath);
-            bool newIsAudio = FilePreviewService.IsAudioFile(ext) || FilePreviewService.IsChiptuneFile(ext);
-
-            Log.Dbg("MediaPreviewControl.LoadNextTrack: enter for {Path} isAudio={IsAudio} wasPlaying={WasPlaying}", filePath, newIsAudio, _isPlaying);
-
-            if (_isAudioMode != newIsAudio)
-            {
-                Log.Info("MediaPreviewControl: mode switch, full load for {Path}", filePath);
-                LoadFile(filePath);
-                return;
-            }
-
-            Log.Info("MediaPreviewControl: swapping source for {Path}", filePath);
-            _loadGeneration++;
+            Log.Info("MediaPreviewControl: switching to {Path}", filePath);
+            _chiptuneSource = null;
+            _chiptuneTrack = 0;
+            _chiptuneTrackCount = 1;
+            _chiptuneTitle = null;
             _currentFilePath = filePath;
             _currentMetadataKey = filePath;
-            _hasEnded = false;
-            _isPlaying = false;
-            ResetProgressUi();
-
-            if (_isAudioMode)
-            {
-                AudioInfoPanel.Visibility = Visibility.Visible;
-                AlbumArtBorder.Visibility = Visibility.Collapsed;
-                DefaultArtPanel.Visibility = Visibility.Visible;
-                TitleText.Text = Path.GetFileNameWithoutExtension(filePath);
-                ArtistText.Text = "";
-                ArtistText.Visibility = Visibility.Collapsed;
-                AlbumText.Text = "";
-                AlbumText.Visibility = Visibility.Collapsed;
-                _ = LoadMetadataAsync(filePath);
-                SetLoadingState(true);
-                _ = AudioLevelService.Instance.SwapSourceAsync(filePath);
-            }
-            else
-            {
-                _currentSourceUri = new Uri(filePath);
-                var source = MediaSource.CreateFromUri(_currentSourceUri);
-                _currentPlaybackItem = new MediaPlaybackItem(source);
-                Player.Pause();
-                Player.Source = _currentPlaybackItem;
-            }
-
-            UpdatePlayPauseIcon();
+            AudioInfoPanel.Visibility = Visibility.Visible;
+            AlbumArtBorder.Visibility = Visibility.Collapsed;
+            DefaultArtPanel.Visibility = Visibility.Visible;
+            TitleText.Text = GetDisplayName(filePath);
+            ArtistText.Visibility = Visibility.Collapsed;
+            AlbumText.Visibility = Visibility.Collapsed;
             Visibility = Visibility.Visible;
-            PlayerStateChanged?.Invoke(this, EventArgs.Empty);
+            BeginPlaybackLoad(replacePending: true);
+            _ = LoadMetadataAsync(filePath);
         }
 
         public void ShowPlaceholder(string filePath)
@@ -540,7 +516,8 @@ namespace XFiles.Controls
             Log.Info("MediaPreviewControl.StartAudioPlayback: starting for {Path}", filePath ?? "(null)");
             int gen = ++_loadGeneration;
             if (!string.IsNullOrEmpty(_lastLoadedSource) &&
-                !string.Equals(_lastLoadedSource, filePath, StringComparison.OrdinalIgnoreCase))
+                (!string.Equals(_lastLoadedSource, filePath, StringComparison.OrdinalIgnoreCase) ||
+                 _lastLoadedTrack != _chiptuneTrack))
             {
                 // Free the native session lock held by the render of the track being
                 // left, so the new decode does not wait for the orphaned render to
@@ -561,7 +538,6 @@ namespace XFiles.Controls
                     if (gen != _loadGeneration)
                     {
                         Log.Dbg("MediaPreviewControl.StartAudioPlayback: stale chiptune load (gen {Gen} != {Current}) — aborting", gen, _loadGeneration);
-                        SetLoadingState(false);
                         return;
                     }
                     if (playPath == null)
@@ -588,14 +564,12 @@ namespace XFiles.Controls
                 VuMeter.AttachService(AudioLevelService.Instance);
 #endif
                 _ownsAudioService = true;
-                if (AudioLevelService.Instance.IsGraphLive)
-                    await AudioLevelService.Instance.SwapSourceAsync(playPath, forceStream: chiptune);
-                else
-                    await AudioLevelService.Instance.LoadAndPlay(playPath, forceStream: chiptune);
+                await AudioLevelService.Instance.SwapSourceAsync(playPath, forceStream: chiptune);
             }
             catch (Exception ex)
             {
                 Log.Warn("Failed to start audio playback", ex);
+                if (gen != _loadGeneration) return;
                 AudioLevelService.Instance.Stop();
                 _isPlaying = false;
                 _progressTimer.Stop();
@@ -1291,15 +1265,15 @@ namespace XFiles.Controls
                 Player.Play();
         }
 
-        private void BeginPlaybackLoad()
+        private void BeginPlaybackLoad(bool replacePending = false)
         {
-            if (_isLoadingPlayback) return;
+            if (_isLoadingPlayback && !replacePending) return;
             if (string.IsNullOrEmpty(_currentFilePath)) return;
             SetLoadingState(true);
             _hasEnded = false;
             _isPlaying = true;
             UpdatePlayPauseIcon();
-            _progressTimer.Start();
+            _progressTimer.Stop();
             PlayerStateChanged?.Invoke(this, EventArgs.Empty);
             _ = StartAudioPlayback(_currentFilePath);
         }
@@ -1453,9 +1427,10 @@ namespace XFiles.Controls
 
         private async void OnAudioMediaOpened(object sender, EventArgs args)
         {
+            int gen = _ownedAudioGen;
             await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
-                if (_ownedAudioGen != _loadGeneration)
+                if (gen != _loadGeneration || !_ownsAudioService || !AudioLevelService.Instance.IsPlaying)
                 {
                     Log.Dbg("MediaPreviewControl: stale media-opened event (gen {Gen} != {Current}) — ignoring", _ownedAudioGen, _loadGeneration);
                     return;
@@ -1472,9 +1447,10 @@ namespace XFiles.Controls
 
         private async void OnAudioMediaEnded(object sender, EventArgs args)
         {
+            int gen = _ownedAudioGen;
             await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
-                if (_isLoadingPlayback)
+                if (gen != _loadGeneration || !_ownsAudioService || _isLoadingPlayback)
                 {
                     // The old track hit EOF because its render was cancelled when we
                     // navigated; a new track is about to swap in. Ignoring prevents
@@ -1483,29 +1459,19 @@ namespace XFiles.Controls
                     return;
                 }
                 Log.Info("MediaPreview: {File} — audio ended, cleaning up, firing AudioTrackEnded", _currentFilePath ?? "(null)");
-                AudioLevelService.Instance.Stop();
-#if AUDIO_ANALYSIS
-                VuMeter.DetachService();
-#endif
-                _isPlaying = false;
-                SetLoadingState(false);
-                UpdatePlayPauseIcon();
                 _progressTimer.Stop();
                 ProgressSlider.Value = 100;
-                PlayerStateChanged?.Invoke(this, EventArgs.Empty);
                 AudioTrackEnded?.Invoke(this, EventArgs.Empty);
             });
         }
 
         private async void OnAudioMediaFailed(object sender, EventArgs args)
         {
+            int gen = _ownedAudioGen;
             await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
-                if (_isLoadingPlayback)
-                {
-                    Log.Dbg("MediaPreview: old track failed while a new load is pending — ignoring");
+                if (gen != _loadGeneration || !_ownsAudioService)
                     return;
-                }
                 Log.Warn("AudioLevelService media failed — cleaning up");
                 AudioLevelService.Instance.Stop();
 #if AUDIO_ANALYSIS
@@ -1681,23 +1647,17 @@ namespace XFiles.Controls
                 {
                     _hasEnded = true;
                     Log.Info("MediaPreview: {File} — position reached end ({Current}/{Total}), firing ended event", _currentFilePath ?? "(null)", current, total);
-                    _isPlaying = false;
-                    UpdatePlayPauseIcon();
                     _progressTimer.Stop();
                     ProgressSlider.Value = 100;
-                    PlayerStateChanged?.Invoke(this, EventArgs.Empty);
-                if (_isAudioMode)
-                {
-                    AudioLevelService.Instance.Stop();
-#if AUDIO_ANALYSIS
-                    VuMeter.DetachService();
-#endif
-                    AudioTrackEnded?.Invoke(this, EventArgs.Empty);
-                }
-                else
-                {
-                    VideoTrackEnded?.Invoke(this, EventArgs.Empty);
-                }
+                    if (_isAudioMode)
+                        AudioTrackEnded?.Invoke(this, EventArgs.Empty);
+                    else
+                    {
+                        _isPlaying = false;
+                        UpdatePlayPauseIcon();
+                        PlayerStateChanged?.Invoke(this, EventArgs.Empty);
+                        VideoTrackEnded?.Invoke(this, EventArgs.Empty);
+                    }
                 }
             }
         }

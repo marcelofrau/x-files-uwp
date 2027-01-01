@@ -5,6 +5,7 @@
     Visibility="Collapsed">
 
     <Grid x:Name="Overlay" Background="#CC0D1117" Tapped="OnOverlayTapped" KeyDown="OnKeyDown"
+          PreviewKeyDown="OnPreviewKeyDown"
           IsHitTestVisible="True">
         <Border Background="#1A1D23"
                 BorderBrush="#2A2D33"
@@ -42,7 +43,7 @@
                             Click="OnYesClicked"
                             Margin="0,0,8,0">
                         <StackPanel Orientation="Horizontal">
-                            <Image Source="ms-appx:///Assets/GamepadButtons/abxy/a.png"
+                            <Image x:Name="YesIcon" Source="ms-appx:///Assets/GamepadButtons/abxy/a.png"
                                    Width="18" Height="18" Margin="0,0,6,0"
                                    VerticalAlignment="Center" />
                             <TextBlock x:Name="YesLabel"

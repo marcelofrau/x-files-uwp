@@ -1830,19 +1830,16 @@
         <!-- About overlay -->
         <Grid x:Name="AboutOverlay" Visibility="Collapsed"
               Grid.Row="0" Grid.RowSpan="3"
+              Background="{StaticResource AppMenuScrimBrush}"
               HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-            <Grid.Background>
-                <SolidColorBrush Color="#E60D1117" />
-            </Grid.Background>
-            <Border HorizontalAlignment="Center" VerticalAlignment="Center"
-                    Width="920" MaxWidth="920"
-                    Background="#FF0D1117" BorderBrush="#FF93C43C" BorderThickness="2"
-                    CornerRadius="8">
+            <Border Style="{StaticResource AppMenuPanelStyle}" VerticalAlignment="Center"
+                    MaxWidth="720" Margin="24">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
                 <Grid>
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="300" />
+                        <ColumnDefinition Width="1*" />
                         <ColumnDefinition Width="1" />
-                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="2*" />
                     </Grid.ColumnDefinitions>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="*" />
@@ -1851,123 +1848,93 @@
 
                     <!-- Left: brand column -->
                     <StackPanel Grid.Column="0" Grid.Row="0"
-                                VerticalAlignment="Center" Margin="28,24,28,20">
+                                VerticalAlignment="Center" Margin="16">
                         <Image Source="ms-appx:///Assets/Wide310x150Logo.scale-200.png"
-                               Stretch="Uniform"
+                               MaxWidth="150" Stretch="Uniform"
                                HorizontalAlignment="Center"
-                               Margin="0,0,0,16" />
+                               Margin="0,0,0,8" />
                         <TextBlock x:Name="AboutVersionText"
                                    FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                                   FontSize="17" Foreground="#FF93C43C"
+                                    FontSize="16" Foreground="{StaticResource XFilesAccentBrush}"
                                    HorizontalAlignment="Center" />
                         <TextBlock Text="Marcelo Frau"
                                    FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="12" Foreground="#888888"
+                                    FontSize="13" Foreground="{StaticResource XFilesForegroundBrush}"
                                    HorizontalAlignment="Center"
                                    Margin="0,5,0,0" />
                         <TextBlock Text="GPL-3.0-only"
                                    FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="11" Foreground="#FFD4A017"
+                                    FontSize="12" Foreground="{StaticResource XFilesTextMutedBrush}"
                                    HorizontalAlignment="Center"
                                    Margin="0,3,0,0" />
                     </StackPanel>
 
-                    <Border Grid.Column="1" Grid.RowSpan="2" Background="#252830" />
+                    <Border Grid.Column="1" Background="{StaticResource XFilesBorderBrush}" Margin="0,16" />
 
                     <!-- Right: links, inspirations, acknowledgements -->
                     <StackPanel Grid.Column="2" Grid.Row="0"
-                                VerticalAlignment="Center" Margin="28,20,28,14">
-                        <!-- Links -->
-                        <TextBlock Text="PROJECT"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                                   FontSize="10" Foreground="#55FFFFFF"
-                                   CharacterSpacing="80" Margin="0,0,0,5" />
+                                VerticalAlignment="Center" Margin="16">
+                        <TextBlock Text="About X-Files" Style="{StaticResource AppMenuTitleStyle}"
+                                   AutomationProperties.HeadingLevel="Level1" Margin="0,0,0,8" />
 
                         <HyperlinkButton x:Name="AboutGithubLink"
                                          NavigateUri="https://github.com/marcelofrau/x-files-uwp"
                                          HorizontalAlignment="Left"
-                                         Padding="0"
-                                         Margin="0,0,0,8">
-                            <TextBlock Text="github.com/marcelofrau/x-files-uwp"
-                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                       FontSize="12" Foreground="#FF58A6FF" />
+                                         Style="{StaticResource AppMenuLinkStyle}">
+                            <TextBlock Text="Project on GitHub" TextWrapping="Wrap" />
                         </HyperlinkButton>
 
-                        <Border Background="#252830" Height="1" Margin="0,0,0,12" />
-
                         <!-- Inspirations -->
-                        <TextBlock Text="INSPIRED BY"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                                   FontSize="10" Foreground="#55FFFFFF"
-                                   CharacterSpacing="80" Margin="0,0,0,5" />
-
                         <HyperlinkButton x:Name="AboutYaziLink"
                                          NavigateUri="https://github.com/sxyazi/yazi"
                                          HorizontalAlignment="Left"
-                                         Padding="0"
-                                         Margin="0,0,0,2">
-                            <TextBlock Text="yazi — blazing fast terminal file manager"
-                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                       FontSize="12" Foreground="#FF58A6FF" />
+                                         Style="{StaticResource AppMenuLinkStyle}">
+                            <TextBlock Text="Inspired by yazi" TextWrapping="Wrap" />
                         </HyperlinkButton>
 
                         <TextBlock Text="Miller column navigation, keyboard-driven UX"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="10" Foreground="#55FFFFFF"
-                                   Margin="0,0,0,0" />
-
-                        <Border Background="#252830" Height="1" Margin="0,12,0,12" />
+                                   Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap" />
 
                         <!-- Acknowledgements -->
                         <TextBlock Text="COMMUNITY"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                                   FontSize="10" Foreground="#55FFFFFF"
-                                   CharacterSpacing="80" Margin="0,0,0,5" />
+                                   Style="{StaticResource AppMenuSectionStyle}" Margin="0,12,0,4" />
 
                         <TextBlock Text="Thanks to the emulationrevival community"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="11" Foreground="#CCFFFFFF"
-                                   Margin="0,0,0,2" />
+                                   Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap" />
 
-                        <TextBlock FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="10" Foreground="#888888"
-                                   TextWrapping="Wrap">
+                        <TextBlock Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap">
                             <Run Text="alouisious" Foreground="#FF93C43C" FontWeight="Bold" /> — features &amp; ideas
                         </TextBlock>
 
-                        <TextBlock FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="10" Foreground="#888888"
-                                   TextWrapping="Wrap">
+                        <TextBlock Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap">
                             <Run Text="MewLew" Foreground="#FF93C43C" FontWeight="Bold" />, <Run Text="Caorthann" Foreground="#FF93C43C" FontWeight="Bold" />, <Run Text="DanP142" Foreground="#FF93C43C" FontWeight="Bold" /> — support &amp; homebrew community
                         </TextBlock>
                     </StackPanel>
 
                     <!-- Footer -->
-                    <StackPanel Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3"
-                                Margin="0,2,0,14">
-                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="6">
+                    <Border Grid.Row="1" Grid.ColumnSpan="3" Margin="16,0,16,12" Padding="0,8,0,0"
+                            BorderBrush="{StaticResource XFilesBorderBrush}" BorderThickness="0,1,0,0">
+                      <StackPanel Spacing="6">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
                             <Image Source="ms-appx:///Assets/GamepadButtons/abxy/b.png"
                                    Width="14" Height="14" Stretch="Uniform"
                                    VerticalAlignment="Center" />
                             <TextBlock Text="Back"
-                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                       FontSize="11" Foreground="#44FFFFFF"
+                                       Style="{StaticResource AppMenuCaptionStyle}"
                                        VerticalAlignment="Center" />
                             <Image Source="ms-appx:///Assets/GamepadButtons/abxy/y.png"
                                    Width="14" Height="14" Stretch="Uniform"
                                    VerticalAlignment="Center" Margin="14,0,0,0" />
                             <TextBlock Text="Re-probe portal"
-                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                       FontSize="11" Foreground="#44FFFFFF"
+                                       Style="{StaticResource AppMenuCaptionStyle}"
                                        VerticalAlignment="Center" />
                         </StackPanel>
                         <TextBlock x:Name="AboutPortalStatusText"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="10" Foreground="#66FFFFFF"
-                                   TextWrapping="Wrap" TextAlignment="Center"
-                                   Margin="28,8,28,0" />
-                    </StackPanel>
+                                   Style="{StaticResource AppMenuCaptionStyle}" TextWrapping="Wrap" />
+                      </StackPanel>
+                    </Border>
                 </Grid>
+                </ScrollViewer>
             </Border>
         </Grid>
 
@@ -2133,6 +2100,7 @@
 
         <!-- Controls guide overlay (fullscreen) -->
         <controls:ControlsGuideOverlay x:Name="ControlsGuideControl" />
+        <controls:AlertDialog x:Name="AppImportDialogControl" Grid.RowSpan="3" />
 
     </Grid>
 </Page>

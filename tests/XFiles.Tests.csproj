@@ -51,6 +51,7 @@
     <Compile Include="..\XFiles\FileSystem\RomHeaderParser.cs" Link="Linked\FileSystem\RomHeaderParser.cs" />
     <Compile Include="..\XFiles\Metadata\FilenameParser.cs" Link="Linked\Metadata\FilenameParser.cs" />
     <Compile Include="..\XFiles\Metadata\MetadataCacheDb.cs" Link="Linked\Metadata\MetadataCacheDb.cs" />
+    <Compile Include="..\XFiles\Settings\PortableProfile.cs" Link="Linked\Settings\PortableProfile.cs" />
     <Compile Include="..\XFiles\Network\NetworkProtocol.cs" Link="Linked\Network\NetworkProtocol.cs" />
     <Compile Include="..\XFiles\Network\NetworkServerConfig.cs" Link="Linked\Network\NetworkServerConfig.cs" />
     <Compile Include="..\XFiles\Network\NetworkUrl.cs" Link="Linked\Network\NetworkUrl.cs" />
@@ -76,10 +77,15 @@
     <Compile Include="..\XFiles\Services\PortalCore.cs" Link="Linked\Services\PortalCore.cs" />
     <Compile Include="..\XFiles\Services\PortalModels.cs" Link="Linked\Services\PortalModels.cs" />
     <Compile Include="..\XFiles\Services\CompanionRelayCore.cs" Link="Linked\Services\CompanionRelayCore.cs" />
+    <Compile Include="..\XFiles\Services\AppImportRequest.cs" Link="Linked\Services\AppImportRequest.cs" />
     <Compile Include="..\XFiles\FileSystem\MusicFormatClassifier.cs" Link="Linked\FileSystem\MusicFormatClassifier.cs" />
     <Compile Include="..\XFiles\Services\DownloadHelpers.cs" Link="Linked\Services\DownloadHelpers.cs" />
     <Compile Include="..\XFiles\FileSystem\OperationProgress.cs" Link="Linked\FileSystem\OperationProgress.cs" />
     <Compile Include="..\XFiles\Network\NetworkCopyService.cs" Link="Linked\Network\NetworkCopyService.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\XFiles\Theming\BladeTheme.xaml" LogicalName="BladeTheme.xaml" />
   </ItemGroup>
 
 </Project>

@@ -1,52 +1,65 @@
 using System;
-using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using SQLite;
-using Windows.Storage;
+using XFiles.Settings;
 
 namespace XFiles.Metadata
 {
     public class MetadataCache
     {
-        private const string DbFileName = "metadata.db";
         private const long MaxCacheAgeMs = 90L * 24 * 60 * 60 * 1000;
         private const long MaxCoverArtAgeMs = 180L * 24 * 60 * 60 * 1000;
         private const long MaxLibRetroCacheAgeMs = 30L * 24 * 60 * 60 * 1000;
         private const int CurrentSchemaVersion = 3;
 
         private static readonly Lazy<Task<SQLiteAsyncConnection>> _dbLazy =
-            new Lazy<Task<SQLiteAsyncConnection>>(async () =>
+            new Lazy<Task<SQLiteAsyncConnection>>(() => OpenDatabaseAsync(ProfileStorage.ProfileRoot),
+                LazyThreadSafetyMode.ExecutionAndPublication);
+
+        private static readonly Lazy<Task<SQLiteAsyncConnection>> _privateDbLazy =
+            new Lazy<Task<SQLiteAsyncConnection>>(() => OpenDatabaseAsync(ProfileStorage.LocalRoot),
+                LazyThreadSafetyMode.ExecutionAndPublication);
+
+        private static async Task<SQLiteAsyncConnection> OpenDatabaseAsync(string root)
+        {
+            string dbPath = PortableProfile.DatabasePath(root);
+            bool portable = root == ProfileStorage.PortableRoot;
+            var db = portable
+                ? new SQLiteAsyncConnection(dbPath, SQLiteOpenFlags.ReadWrite | SQLiteOpenFlags.FullMutex)
+                : new SQLiteAsyncConnection(dbPath);
+            if (portable)
+                await db.ExecuteAsync("PRAGMA trusted_schema = OFF");
+
+            await db.CreateTableAsync<SchemaVersionEntry>();
+            var versionEntry = await db.Table<SchemaVersionEntry>()
+                .Where(v => v.Id == 1).FirstOrDefaultAsync();
+            int currentVersion = versionEntry?.Version ?? 0;
+
+            if (currentVersion < CurrentSchemaVersion)
             {
-                string dbPath = Path.Combine(
-                    ApplicationData.Current.LocalFolder.Path, DbFileName);
-                var db = new SQLiteAsyncConnection(dbPath);
+                Log.Info("MetadataCache: migrating schema v{Old} → v{New}", currentVersion, CurrentSchemaVersion);
+                await RunMigrationsAsync(db, currentVersion);
+            }
 
-                await db.CreateTableAsync<SchemaVersionEntry>();
-                var versionEntry = await db.Table<SchemaVersionEntry>()
-                    .Where(v => v.Id == 1).FirstOrDefaultAsync();
-                int currentVersion = versionEntry?.Version ?? 0;
-
-                if (currentVersion < CurrentSchemaVersion)
-                {
-                    Log.Info("MetadataCache: migrating schema v{Old} → v{New}", currentVersion, CurrentSchemaVersion);
-                    await RunMigrationsAsync(db, currentVersion);
-                }
-
-                await db.CreateTableAsync<MetadataCacheEntry>();
-                await db.CreateTableAsync<CoverArtEntry>();
-                await db.CreateTableAsync<AppSettingEntry>();
-                await db.CreateTableAsync<LibRetroThumbnailEntry>();
-                await db.CreateTableAsync<NetworkServerEntry>();
-                Log.Info("MetadataCache: database opened at {Path} schema v{Version}", DbFileName, CurrentSchemaVersion);
-                return db;
-            }, LazyThreadSafetyMode.ExecutionAndPublication);
+            await db.CreateTableAsync<MetadataCacheEntry>();
+            await db.CreateTableAsync<CoverArtEntry>();
+            await db.CreateTableAsync<AppSettingEntry>();
+            await db.CreateTableAsync<LibRetroThumbnailEntry>();
+            await db.CreateTableAsync<NetworkServerEntry>();
+            Log.Info("MetadataCache: database opened at {Path} schema v{Version}", dbPath, CurrentSchemaVersion);
+            return db;
+        }
 
         /// <summary>
         /// Shared lazy connection to metadata.db. Used by the metadata cache and
         /// by NetworkServerManager (same file, single connection instance).
         /// </summary>
         public static Task<SQLiteAsyncConnection> GetDbAsync() => _dbLazy.Value;
+
+        private static Task<SQLiteAsyncConnection> GetSettingsDbAsync(string key) =>
+            ProfileStorage.PortableRoot != null && PortableProfile.IsPrivateSetting(key)
+                ? _privateDbLazy.Value : GetDbAsync();
 
         private static async Task RunMigrationsAsync(SQLiteAsyncConnection db, int fromVersion)
         {
@@ -83,7 +96,7 @@ namespace XFiles.Metadata
         {
             try
             {
-                var db = await GetDbAsync();
+                var db = await GetSettingsDbAsync(key);
                 var entry = await db.Table<AppSettingEntry>()
                     .Where(s => s.Key == key).FirstOrDefaultAsync();
                 return entry?.Value ?? defaultValue;
@@ -99,7 +112,7 @@ namespace XFiles.Metadata
         {
             try
             {
-                var db = await GetDbAsync();
+                var db = await GetSettingsDbAsync(key);
                 var existing = await db.Table<AppSettingEntry>()
                     .Where(s => s.Key == key).FirstOrDefaultAsync();
                 if (existing != null)
@@ -116,6 +129,17 @@ namespace XFiles.Metadata
             {
                 Log.Warn("MetadataCache: SetSettingAsync failed key='{Key}'", ex, key);
             }
+        }
+
+        internal static async Task SetBgmTrackAsync(string fileName, string sourceName)
+        {
+            var db = await GetDbAsync();
+            await db.RunInTransactionAsync(connection =>
+            {
+                connection.InsertOrReplace(new AppSettingEntry { Key = "BgmFileName", Value = fileName });
+                connection.InsertOrReplace(new AppSettingEntry { Key = "BgmSourceName", Value = sourceName });
+                connection.InsertOrReplace(new AppSettingEntry { Key = "BgmEnabled", Value = "true" });
+            });
         }
 
         public async Task<MetadataMatch> GetAsync(string cacheKey)

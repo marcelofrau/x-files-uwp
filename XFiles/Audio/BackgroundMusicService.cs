@@ -13,8 +13,8 @@ using XFiles.Settings;
 namespace XFiles.Audio
 {
     /// <summary>
-    /// Loop-playing background music, sourced from a copy inside LocalState\BGM so
-    /// playback never touches an external drive. Owns a dedicated AudioGraph,
+    /// Loop-playing background music, played from app-local storage so playback
+    /// doesn't require direct AudioGraph access to USB files. Owns a dedicated AudioGraph,
     /// separate from AudioLevelService (the media player), so both can run at once.
     /// </summary>
     /// <remarks>
@@ -64,12 +64,12 @@ namespace XFiles.Audio
         public bool IsPlaying => _isEnabled && !_isPaused && _graphRunning;
         public string SourceName => string.IsNullOrEmpty(_bgmSourceName) ? _bgmFileName : _bgmSourceName;
 
+        private static StorageFolder MusicStorage => ProfileStorage.PortableRoot == null
+            ? ApplicationData.Current.LocalFolder : ApplicationData.Current.LocalCacheFolder;
+
         /// <summary>
-        /// One-time startup. Reads settings; if enabled and the LocalState copy
-        /// still exists, starts looping playback. If enabled but no track is
-        /// present (first run, or LocalState\BGM\ was deleted), installs the
-        /// bundled default and plays it. Never blocks first paint — the caller
-        /// fires this and forgets.
+        /// Read the selected track and stage a portable copy locally before playback.
+        /// A fresh profile can render the bundled default on demand.
         /// </summary>
         public async Task InitializeAsync(Task chimeWait = null)
         {
@@ -84,49 +84,11 @@ namespace XFiles.Audio
                 _volume = MusicFormatClassifier.PercentToGain(await XFilesSettings.GetBgmVolumeAsync());
 
                 bool enabled = await XFilesSettings.GetBgmEnabledAsync();
+                _bgmFileName = await XFilesSettings.GetBgmFileNameAsync();
+                _bgmSourceName = await XFilesSettings.GetBgmSourceNameAsync();
                 if (!enabled) { _isEnabled = false; return; }
 
-                // The BGM folder doubles as the install state: when it (or the
-                // track inside it) is gone, restore the initial state by
-                // reinstalling the bundled default. Do NOT create the folder
-                // before checking — creating it would mask the first-run signal.
-                StorageFolder folder = null;
-                try
-                {
-                    folder = await ApplicationData.Current.LocalFolder.GetFolderAsync(FolderName);
-                }
-                catch (FileNotFoundException)
-                {
-                    folder = null;
-                }
-
-                string fileName = await XFilesSettings.GetBgmFileNameAsync();
-                StorageFile file = null;
-                if (folder != null && !string.IsNullOrEmpty(fileName))
-                {
-                    try
-                    {
-                        file = await folder.GetFileAsync(fileName);
-                    }
-                    catch (FileNotFoundException)
-                    {
-                        file = null;
-                    }
-                }
-
-                if (file == null)
-                {
-                    Log.Info("BackgroundMusic.Initialize: no BGM track present — installing bundled default");
-                    await InstallDefaultAsync();
-                    return;
-                }
-
-                _bgmFolder = folder;
-                _bgmFileName = fileName;
-                _bgmSourceName = await XFilesSettings.GetBgmSourceNameAsync();
-                _isEnabled = true;
-                Log.Info("BackgroundMusic.Initialize: starting '{Name}' at {Vol:F0}%", fileName, _volume * 100f);
-                await PlayFileAsync(file.Path);
+                await PlaySelectedTrackAsync();
             }
             catch (Exception ex)
             {
@@ -134,9 +96,48 @@ namespace XFiles.Audio
                 _isEnabled = false;
             }
         }
+
+        private async Task PlaySelectedTrackAsync()
+        {
+            string portableRoot = ProfileStorage.PortableRoot;
+            string fileName = _bgmFileName;
+            if (PortableProfile.IsMusicFileName(fileName))
+            {
+                _bgmFolder = await MusicStorage.CreateFolderAsync(FolderName, CreationCollisionOption.OpenIfExists);
+                string path = Path.Combine(_bgmFolder.Path, fileName);
+                bool available = portableRoot != null
+                    ? await Task.Run(() =>
+                    {
+                        string source = Path.Combine(PortableProfile.MusicFolder(portableRoot), fileName);
+                        if (!File.Exists(source)) return false;
+                        PortableProfile.CopyMusic(source, path);
+                        return true;
+                    })
+                    : File.Exists(path);
+
+                if (available)
+                {
+                    _isEnabled = true;
+                    _isPaused = false;
+                    Log.Info("BackgroundMusic: starting '{Name}' at {Vol:F0}%", _bgmFileName, _volume * 100f);
+                    await PlayFileAsync(path);
+                    return;
+                }
+
+                if (portableRoot != null && _bgmSourceName != DefaultDisplayName)
+                {
+                    Log.Warn("BackgroundMusic: selected USB track is unavailable: {Name}", _bgmFileName);
+                    return;
+                }
+            }
+
+            Log.Info("BackgroundMusic: no BGM track present — installing bundled default");
+            await InstallDefaultAsync();
+        }
+
         /// <summary>
         /// First-run / fresh-state install: streams the bundled default SPC into
-        /// LocalState\BGM\bgm.wav via the growing-file render (same validated
+        /// the local BGM playback folder via the growing-file render (same validated
         /// pipeline as the media player), starts playback as soon as enough audio
         /// exists, and lets the render finish in the background. Persists the
         /// display name so the settings menus show the track title.
@@ -145,7 +146,7 @@ namespace XFiles.Audio
         {
             try
             {
-                _bgmFolder = await ApplicationData.Current.LocalFolder
+                _bgmFolder = await MusicStorage
                     .CreateFolderAsync(FolderName, CreationCollisionOption.OpenIfExists);
 
                 StorageFile asset = await StorageFile.GetFileFromApplicationUriAsync(
@@ -169,13 +170,11 @@ namespace XFiles.Audio
                     return false;
                 }
 
+                await XFilesSettings.SetBgmTrackAsync(DefaultFileName, DefaultDisplayName);
                 _bgmFileName = DefaultFileName;
                 _bgmSourceName = DefaultDisplayName;
                 _isEnabled = true;
                 _isPaused = false;
-                await XFilesSettings.SetBgmFileNameAsync(DefaultFileName);
-                await XFilesSettings.SetBgmSourceNameAsync(DefaultDisplayName);
-                await XFilesSettings.SetBgmEnabledAsync(true);
                 Log.Info("BackgroundMusic.InstallDefault: bundled default '{Name}' playing", DefaultDisplayName);
                 await PlayFileAsync(targetPath);
                 return true;
@@ -205,22 +204,30 @@ namespace XFiles.Audio
                 }
 
                 if (_bgmFolder == null)
-                    _bgmFolder = await ApplicationData.Current.LocalFolder
+                    _bgmFolder = await MusicStorage
                         .CreateFolderAsync(FolderName, CreationCollisionOption.OpenIfExists);
 
-                string destName;
-                if (MusicFormatClassifier.IsStandardAudio(ext))
+                string portableRoot = ProfileStorage.PortableRoot;
+                string previousName = _bgmFileName;
+                // Publish a new portable file before changing the database pointer. A
+                // failed write or unplug leaves the previously selected track intact.
+                string stem = portableRoot == null ? "bgm" : $"bgm-{Guid.NewGuid():N}";
+                bool standardAudio = MusicFormatClassifier.IsStandardAudio(ext);
+                string destName = stem + (standardAudio ? ext.ToLowerInvariant() : ".wav");
+                string playbackPath = Path.Combine(_bgmFolder.Path, destName);
+                if (standardAudio)
                 {
-                    destName = "bgm" + ext.ToLowerInvariant();
-                    string destPath = Path.Combine(_bgmFolder.Path, destName);
-                    Log.Info("BackgroundMusic.SetTrack: copying '{Source}' → '{Dest}'", sourcePath, destPath);
+                    Log.Info("BackgroundMusic.SetTrack: copying '{Source}' → '{Dest}'", sourcePath, playbackPath);
                     await Task.Run(() =>
                     {
                         byte[] bytes = XFiles.FileSystem.NativeFs.ReadBytes(sourcePath, 0);
                         if (bytes != null)
-                            XFiles.FileSystem.NativeFs.WriteBytesAtomic(destPath, bytes);
+                        {
+                            if (!NativeFs.WriteBytesAtomic(playbackPath, bytes))
+                                throw new IOException("Could not write background music playback copy.");
+                        }
                         else
-                            File.Copy(sourcePath, destPath, overwrite: true);
+                            File.Copy(sourcePath, playbackPath, overwrite: true);
                     });
                 }
                 else
@@ -229,23 +236,31 @@ namespace XFiles.Audio
                         XFiles.FileSystem.NativeFs.ReadBytes(sourcePath, 0) ?? File.ReadAllBytes(sourcePath));
                     Log.Info("BackgroundMusic.SetTrack: rendering chiptune '{Source}' to WAV", sourcePath);
                     string wavPath = await RetroAudioPlayer.RenderToWavAsync(sourcePath, data, ext, 0);
-                    destName = "bgm.wav";
-                    string destPath = Path.Combine(_bgmFolder.Path, destName);
-                    await Task.Run(() => File.Copy(wavPath, destPath, overwrite: true));
+                    await Task.Run(() => File.Copy(wavPath, playbackPath, overwrite: true));
                 }
 
-                await CleanupStaleCopiesAsync(destName);
+                if (portableRoot != null)
+                {
+                    string portablePath = Path.Combine(PortableProfile.MusicFolder(portableRoot), destName);
+                    await Task.Run(() => PortableProfile.CopyMusic(playbackPath, portablePath));
+                    Log.Info("BackgroundMusic.SetTrack: saved portable track at {Path}", portablePath);
+                }
 
+                string sourceName = Path.GetFileName(sourcePath);
+                await XFilesSettings.SetBgmTrackAsync(destName, sourceName);
                 _bgmFileName = destName;
-                _bgmSourceName = Path.GetFileName(sourcePath);
+                _bgmSourceName = sourceName;
                 _isEnabled = true;
                 _isPaused = false;
-                await XFilesSettings.SetBgmFileNameAsync(destName);
-                await XFilesSettings.SetBgmSourceNameAsync(_bgmSourceName);
-                await XFilesSettings.SetBgmEnabledAsync(true);
 
-                StorageFile file = await _bgmFolder.GetFileAsync(destName);
-                await PlayFileAsync(file.Path);
+                await PlayFileAsync(playbackPath);
+                await CleanupStaleCopiesAsync(destName);
+                if (portableRoot != null && previousName != destName && PortableProfile.IsMusicFileName(previousName))
+                {
+                    string previousPath = Path.Combine(PortableProfile.MusicFolder(portableRoot), previousName);
+                    try { File.Delete(previousPath); }
+                    catch (Exception ex) { Log.Warn("BackgroundMusic.SetTrack: could not remove old portable track", ex); }
+                }
                 Log.Info("BackgroundMusic.SetTrack: playing '{Name}'", destName);
                 return true;
             }
@@ -261,24 +276,9 @@ namespace XFiles.Audio
         {
             try
             {
-                if (enabled && _bgmFolder == null)
-                    _bgmFolder = await ApplicationData.Current.LocalFolder
-                        .CreateFolderAsync(FolderName, CreationCollisionOption.OpenIfExists);
-
                 if (enabled)
                 {
-                    if (!string.IsNullOrEmpty(_bgmFileName))
-                    {
-                        StorageFile file = await _bgmFolder.GetFileAsync(_bgmFileName);
-                        _isEnabled = true;
-                        _isPaused = false;
-                        await PlayFileAsync(file.Path);
-                    }
-                    else
-                    {
-                        Log.Info("BackgroundMusic.SetEnabled: enabled but no track — installing bundled default");
-                        await InstallDefaultAsync();
-                    }
+                    await PlaySelectedTrackAsync();
                 }
                 else
                 {

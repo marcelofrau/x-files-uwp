@@ -59,7 +59,9 @@ Log.Verb/Dbg/Info/Warn/Err
   instead.
 - **File sink**: Rolling, one file per app session, keeps the last **5** archived
   sessions (`MaxArchivedSessions = 5`), stored in
-  `ApplicationData.Current.LocalFolder/logs/`. Archived sessions are gzip-compressed
+  `LocalState\logs`. On Xbox, an active [portable profile](#portable-profile-on-xbox)
+  also writes the session to `E:\x-files\logs`; the local copy keeps Device Portal
+  log capture available. Archived sessions are gzip-compressed
   (`.log.gz`) to save storage. `GetAllSessionsContent()` reads both `.log` and
   `.log.gz` files for the log viewer / sharing (truncated to `MaxShareBytes`).
 - **Output format**: `[Timestamp Level] Message`
@@ -87,7 +89,22 @@ Log.Verb/Dbg/Info/Warn/Err
   (`CompressExistingLogs()`) compresses any pre-existing uncompressed archives from
   older versions.
 - **Clear Logs**: Available in Settings → Clear Data → Clear Logs. Deletes all
-  `xfiles-*.log` and `xfiles-*.log.gz` files (not the active log).
+  `xfiles-*.log` and `xfiles-*.log.gz` files in the local and active portable log
+  folders (not the active log).
+
+## Portable Profile on Xbox
+
+When X-Files starts with a writable `E:` drive, it creates or opens `E:\x-files`.
+The first successful start copies preferences, favorites, network locations,
+metadata and the selected background music from `LocalState`. Later starts use
+that drive's existing profile, including after reinstall. Connect the drive before
+opening the app; close the app before unplugging it. Without a usable drive the
+app opens its local profile for that session. Changes made in the two profiles
+are independent.
+
+The drive holds `metadata.db`, `BGM` (selected tracks) and `logs`. Passwords,
+Device Portal credentials, SFTP host trust and temporary downloads stay in
+app-local storage or Windows Credential Locker.
 
 ## Settings Migration
 

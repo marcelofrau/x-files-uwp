@@ -31,6 +31,23 @@ or to a shared folder accessible from the Xbox browser.
 
 ## 4. Automated CLI Deploy (Developers)
 
+With the Debug package running in the foreground, the app probe uses the same
+authenticated Device Portal connection as the log tool:
+
+```powershell
+pwsh -NoProfile -File scripts/xbox.ps1 -Action probe -ProbeAction state
+pwsh -NoProfile -File scripts/xbox.ps1 -Action probe -ProbeAction settings
+```
+
+Use `menu`, `settings`, or `back` to test overlays; `app-data`, `select-audio`,
+`play`, `fullscreen`, `next`, and `previous` to test audio. `app-data` opens the
+app's local folder from the root, and `select-audio` selects the first audio file
+in the current folder. `accepted` means the app accepted the action; query
+`state` separately to inspect the result of an asynchronous transition. The probe
+reports UI and playback state without file names or credentials. It uses two
+fixed files in `LocalState` through Device Portal; there is no additional LAN
+listener. Use one client at a time. Release builds do not read probe requests.
+
 For local dev loops, copy `.env.example` to `.env` (gitignored) and fill in your
 console's IP and Device Portal credentials (`XBOX_IP`, `XBOX_PORT`, `XBOX_USER`,
 `XBOX_PASS`).

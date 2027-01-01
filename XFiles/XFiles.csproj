@@ -161,6 +161,10 @@
     <Compile Include="Metadata\MetadataGuesser.cs" />
     <Compile Include="Metadata\MediaMetadataProbe.cs" />
     <Compile Include="Settings\XFilesSettings.cs" />
+    <Compile Include="Settings\ProfileStorage.cs" />
+    <Compile Include="Settings\PortableProfile.cs" />
+    <Compile Include="Services\AppImportRequest.cs" />
+    <Compile Include="Services\AppImportService.cs" />
     <Compile Include="Log.cs" />
     <Compile Include="Controls\CounterPage.xaml.cs">
       <DependentUpon>CounterPage.xaml</DependentUpon>
@@ -179,6 +183,7 @@
     </Compile>
     <Compile Include="Controls\MillerColumnsPage.Preview.cs" />
     <Compile Include="Controls\MillerColumnsPage.Navigation.cs" />
+    <Compile Include="Controls\MillerColumnsPage.Probe.cs" />
     <Compile Include="Controls\MillerColumnsPage.FileOps.cs" />
     <Compile Include="Controls\MillerColumnsPage.Media.cs" />
     <Compile Include="Controls\MillerColumnsPage.RomCover.cs" />

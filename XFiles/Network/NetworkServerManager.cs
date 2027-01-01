@@ -31,18 +31,23 @@ namespace XFiles.Network
         {
             try
             {
-                var store = await GetStoreAsync();
-                var rows = await store.GetAllAsync();
-                var configs = rows.Select(ToConfig).ToList();
-                configs.Sort((a, b) =>
-                    string.Compare(NetworkUrl.SortKey(a), NetworkUrl.SortKey(b), StringComparison.Ordinal));
-                return configs;
+                return await LoadAllAsync();
             }
             catch (Exception ex)
             {
                 Log.Warn("NetworkServerManager.GetAll: failed", ex);
                 return new List<NetworkServerConfig>();
             }
+        }
+
+        internal static async Task<List<NetworkServerConfig>> LoadAllAsync()
+        {
+            var store = await GetStoreAsync();
+            var rows = await store.GetAllAsync();
+            var configs = rows.Select(ToConfig).ToList();
+            configs.Sort((a, b) =>
+                string.Compare(NetworkUrl.SortKey(a), NetworkUrl.SortKey(b), StringComparison.Ordinal));
+            return configs;
         }
 
         public static async Task<NetworkServerConfig> GetAsync(int id)
@@ -185,6 +190,7 @@ namespace XFiles.Network
                 if (resource == null) return null;
                 var vault = new PasswordVault();
                 var cred = vault.Retrieve(resource, (config.Username ?? "").Trim());
+                cred?.RetrievePassword();
                 return cred?.Password;
             }
             catch (Exception)

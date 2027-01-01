@@ -1970,7 +1970,7 @@ namespace XFiles.Controls
         public async Task OpenRemoteAudioFullscreenAsync(
             string title, Windows.Storage.Streams.IRandomAccessStream stream, string mimeType,
             long locationId = 0, string share = null, string path = null,
-            TimeSpan position = default)
+            TimeSpan position = default, bool reuseGraph = false)
         {
             Log.Info("OpenRemoteAudioFullscreen: '{Title}' mime={Mime}", title, mimeType);
             int gen = ++_fsGeneration;
@@ -1983,12 +1983,14 @@ namespace XFiles.Controls
             _isAudioFullscreen = true;
             _fsAudioEnded = false;
 
-            MediaPreview.Stop();
-
-            StopFsAudioAnalysis();
-            AudioLevelService.Instance.MediaOpened += OnFsAudioOpened;
-            AudioLevelService.Instance.MediaEnded += OnFsAudioEnded;
-            AudioLevelService.Instance.MediaFailed += OnFsAudioFailed;
+            if (!reuseGraph)
+            {
+                MediaPreview.Stop();
+                StopFsAudioAnalysis();
+                AudioLevelService.Instance.MediaOpened += OnFsAudioOpened;
+                AudioLevelService.Instance.MediaEnded += OnFsAudioEnded;
+                AudioLevelService.Instance.MediaFailed += OnFsAudioFailed;
+            }
 
             FsTitleText.Text = title;
             FsArtistText.Text = "";
@@ -2011,19 +2013,18 @@ namespace XFiles.Controls
             FsVuMeter.AttachService(AudioLevelService.Instance);
 #endif
             FsVuMeter.EnsureInitialized();
-            ApplyAudioVisualizerMode();
+            if (!reuseGraph) ApplyAudioVisualizerMode();
             UpdateMediaPlayerFocusUI();
             UpdateDisplayRequest();
             UpdateBgmDucking();
 
             ShowTrackInfoOsd(title, null, null);
 
-            await AudioLevelService.Instance.PlayRemoteStreamAsync(stream, mimeType);
+            await AudioLevelService.Instance.PlayRemoteStreamAsync(stream, mimeType, reuseGraph: reuseGraph);
 
             if (gen != _fsGeneration)
             {
                 Log.Dbg("OpenRemoteAudioFullscreen: stale generation, aborting");
-                SetFsLoading(false);
                 return;
             }
 
@@ -2035,9 +2036,6 @@ namespace XFiles.Controls
 
             if (_fullscreenProgressTimer.IsEnabled == false)
                 _fullscreenProgressTimer.Start();
-
-            if (_fsVisualizerMode != AudioFullscreenMode.Default)
-                ApplyAudioVisualizerMode();
 
             if (!string.IsNullOrEmpty(path) && gen == _fsGeneration)
             {
@@ -2332,6 +2330,7 @@ namespace XFiles.Controls
 
             var nextFile = audioFiles[nextIdx];
             Log.Info("NavigatePreviewTrack: {Direction} to {Path}", direction > 0 ? "next" : "prev", nextFile.FullPath);
+            ClaimInlineAudioPreview(nextFile.Name, Path.GetExtension(nextFile.Name).TrimStart('.').ToUpperInvariant());
 
             int mainIdx = _navigator.Current.Entries.IndexOf(nextFile);
             if (mainIdx >= 0)
@@ -2350,14 +2349,11 @@ namespace XFiles.Controls
             // Chiptune track entry: load the specific subsong (source + track).
             if (nextFile.IsChiptune)
             {
-                MediaPreview.LoadChiptuneTrack(nextFile.ChiptuneSourcePath ?? nextFile.FullPath, nextFile.ChiptuneTrackIndex);
-                MediaPreview.TogglePlayPause();
+                MediaPreview.PlayNextAudioTrack(nextFile.ChiptuneSourcePath ?? nextFile.FullPath, nextFile.ChiptuneTrackIndex);
                 return true;
             }
 
-            MediaPreview.Stop();
-            MediaPreview.LoadFile(nextFile.FullPath);
-            MediaPreview.TogglePlayPause();
+            MediaPreview.PlayNextAudioTrack(nextFile.FullPath);
             return true;
         }
 
@@ -2470,7 +2466,8 @@ namespace XFiles.Controls
             }
 
             _previewNetworkPath = nextFile.NetworkPath;
-            _ = OpenPreviewNetworkTrackAsync(nextFile);
+            ClaimInlineAudioPreview(nextFile.Name, Path.GetExtension(nextFile.Name).TrimStart('.').ToUpperInvariant());
+            _ = OpenPreviewNetworkTrackAsync(nextFile, _previewUiGen);
             return true;
         }
 
@@ -2519,20 +2516,22 @@ namespace XFiles.Controls
                 FooterItemCount.Text = totalCount > 0 ? $"{mainIdx + 1}/{totalCount}" : "";
             }
 
-            MediaPreview.LoadChiptuneTrack(nextTrack.ChiptuneSourcePath, nextTrack.ChiptuneTrackIndex);
-            MediaPreview.TogglePlayPause();
+            MediaPreview.PlayNextAudioTrack(nextTrack.ChiptuneSourcePath, nextTrack.ChiptuneTrackIndex);
             return true;
         }
 
-        private async Task OpenPreviewNetworkTrackAsync(FileEntry file)
+        private async Task OpenPreviewNetworkTrackAsync(FileEntry file, int gen)
         {
             try
             {
                 string ext = System.IO.Path.GetExtension(file.Name);
+                long locationId = _previewNetworkLocationId;
+                string share = _previewNetworkShare;
 
                 if (RetroAudioPlayer.IsChiptuneFile(ext))
                 {
-                    string tempPath = await CacheRemoteFileAsync(_previewNetworkLocationId, _previewNetworkShare, file.NetworkPath, file.Name);
+                    string tempPath = await CacheRemoteFileAsync(locationId, share, file.NetworkPath, file.Name);
+                    if (gen != _previewUiGen || !MediaPreview.IsPlayerActive) return;
                     if (tempPath == null)
                     {
                         Log.Warn("OpenPreviewNetworkTrack: chiptune cache failed for {Name}", file.Name);
@@ -2540,23 +2539,24 @@ namespace XFiles.Controls
                     }
                     _mediaLoadTimer.Stop();
                     _pendingMediaPath = null;
+                    MediaPreview.PlayNextAudioTrack(tempPath, 0);
                     MediaPreview.SetNetworkContext(_previewNetworkShare, file.NetworkPath);
-                    MediaPreview.Stop();
-                    MediaPreview.LoadChiptuneTrack(tempPath, 0);
-                    MediaPreview.TogglePlayPause();
                     return;
                 }
 
                 System.IO.Stream stream = await _navigator.OpenNetworkStreamAsync(
-                    _previewNetworkLocationId, _previewNetworkShare, file.NetworkPath);
+                    locationId, share, file.NetworkPath);
                 if (stream == null) return;
+                if (gen != _previewUiGen || !MediaPreview.IsPlayerActive)
+                {
+                    stream.Dispose();
+                    return;
+                }
 
                 Func<System.IO.Stream> reopen = () =>
                     Task.Run(() => _navigator.OpenNetworkStreamAsync(
-                        _previewNetworkLocationId, _previewNetworkShare, file.NetworkPath))
+                        locationId, share, file.NetworkPath))
                         .GetAwaiter().GetResult();
-
-                MediaPreview.SetNetworkContext(_previewNetworkShare, file.NetworkPath);
 
                 if (FilePreviewService.IsAudioFile(ext))
                 {
@@ -2565,11 +2565,15 @@ namespace XFiles.Controls
                         MimeForRemoteFile(ext),
                         System.IO.Path.GetFileNameWithoutExtension(file.Name),
                         autoPlay: true,
-                        id3StreamFactory: reopen);
+                        id3StreamFactory: reopen, reuseGraph: true, networkShare: share, networkPath: file.NetworkPath);
                 }
                 else
                 {
-                    MediaPreview.LoadRemoteStream(new RemoteStream(stream, reopen), MimeForRemoteFile(ext));
+                    MediaPreview.LoadRemoteStream(
+                        new RemoteStream(stream, reopen),
+                        MimeForRemoteFile(ext),
+                        _previewNetworkShare,
+                        file.NetworkPath);
                     MediaPreview.TogglePlayPause();
                 }
             }
@@ -2699,6 +2703,7 @@ namespace XFiles.Controls
             ShowAudioOsd(direction > 0 ? "Next" : "Prev",
                 direction > 0 ? "ms-appx:///Assets/Views/MillerColumnsPage/osd/osd-next-48.png" : "ms-appx:///Assets/Views/MillerColumnsPage/osd/osd-prev-48.png", 1200);
 
+            SetFsLoading(true);
             _ = OpenFullscreenNetworkTrackAsync(gen, nextFile);
         }
 
@@ -2730,7 +2735,11 @@ namespace XFiles.Controls
                 System.IO.Stream stream = await _navigator.OpenNetworkStreamAsync(
                     _fsNetworkLocationId, _fsNetworkShare, file.NetworkPath);
                 if (stream == null) return;
-                if (gen != _fsGeneration) return;
+                if (gen != _fsGeneration)
+                {
+                    stream.Dispose();
+                    return;
+                }
 
                 Func<System.IO.Stream> reopen = () =>
                     Task.Run(() => _navigator.OpenNetworkStreamAsync(
@@ -2741,11 +2750,15 @@ namespace XFiles.Controls
                     System.IO.Path.GetFileNameWithoutExtension(file.Name),
                     new RemoteStream(stream, reopen),
                     MimeForRemoteFile(ext),
-                    _fsNetworkLocationId, _fsNetworkShare, file.NetworkPath);
+                    _fsNetworkLocationId, _fsNetworkShare, file.NetworkPath, reuseGraph: true);
             }
             catch (Exception ex)
             {
                 Log.Err("OpenFullscreenNetworkTrack: {Ex}", ex);
+            }
+            finally
+            {
+                if (gen == _fsGeneration) SetFsLoading(false);
             }
         }
 
@@ -2920,28 +2933,12 @@ namespace XFiles.Controls
                 _ = LoadFsChiptuneAsync(gen, chipSource, chipTrack);
                 PrefetchNextChiptuneTrack();
             }
-            else if (AudioLevelService.Instance.IsFileLoaded)
+            else
             {
                 Log.Info("NavigateAudioTrack: reusing AudioLevelService, SwapSource to {Path}", nextFile.FullPath);
                 SetFsLoading(true);
                 _ = AudioLevelService.Instance.SwapSourceAsync(nextFile.FullPath);
             }
-            else
-            {
-                StopFsAudioAnalysis();
-                AudioLevelService.Instance.MediaOpened += OnFsAudioOpened;
-                AudioLevelService.Instance.MediaEnded += OnFsAudioEnded;
-                AudioLevelService.Instance.MediaFailed += OnFsAudioFailed;
-#if AUDIO_ANALYSIS
-                FsVuMeter.AttachService(AudioLevelService.Instance);
-#endif
-                SetFsLoading(true);
-                _ = AudioLevelService.Instance.LoadAndPlay(nextFile.FullPath);
-            }
-
-            // Re-apply current visualizer mode with new audio service
-            if (_fsVisualizerMode != AudioFullscreenMode.Default)
-                ApplyAudioVisualizerMode();
 
             FsPlayPauseIcon.Glyph = "\uE769";
             ShowAudioOsd(direction > 0 ? "Next" : "Prev",
@@ -3056,7 +3053,6 @@ namespace XFiles.Controls
             if (gen != _fsGeneration)
             {
                 Log.Dbg("NavigateAudioTrack: stale chiptune decode (gen {Gen} != {Current}) — aborting", gen, _fsGeneration);
-                SetFsLoading(false);
                 return;
             }
             if (string.IsNullOrEmpty(wav))
@@ -3097,7 +3093,6 @@ namespace XFiles.Controls
             if (gen != _fsGeneration)
             {
                 Log.Dbg("NavigateAudioTrack: playback superseded — aborting");
-                SetFsLoading(false);
                 return;
             }
             FsPlayPauseIcon.Glyph = "\uE769";
@@ -3140,8 +3135,10 @@ namespace XFiles.Controls
 
         private async void OnFsAudioOpened(object sender, EventArgs e)
         {
+            int gen = _fsGeneration;
             await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
+                if (!_isAudioFullscreen || gen != _fsGeneration || !AudioLevelService.Instance.IsPlaying) return;
                 FsPlayPauseIcon.Glyph = "\uE769";
                 SetFsLoading(false);
                 Log.Info("FsAudio: opened");
@@ -3150,8 +3147,10 @@ namespace XFiles.Controls
 
         private async void OnFsAudioEnded(object sender, EventArgs e)
         {
+            int gen = _fsGeneration;
             await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
+                if (!_isAudioFullscreen || gen != _fsGeneration) return;
                 if (FsLoadingSpinner.Visibility == Visibility.Visible)
                 {
                     // The old track hit EOF because its render was cancelled when we
@@ -3173,8 +3172,10 @@ namespace XFiles.Controls
 
         private async void OnFsAudioFailed(object sender, EventArgs e)
         {
+            int gen = _fsGeneration;
             await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
+                if (!_isAudioFullscreen || gen != _fsGeneration) return;
                 Log.Warn("FsAudio: failed");
                 FsPlayPauseIcon.Glyph = "\uE768";
                 SetFsLoading(false);

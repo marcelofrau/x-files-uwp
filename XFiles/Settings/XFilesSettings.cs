@@ -64,18 +64,17 @@ namespace XFiles.Settings
 
         public static int GetCurrentSettingsVersion() => CurrentSettingsVersion;
 
-        // Portal credentials (Device Portal). Stored in SQLite like every other
-        // setting — the console has no build-time .env.
+        // Portal credentials stay in LocalState even when the portable profile is active.
         public static async Task<string> GetPortalUserAsync()
-            => await GetStringAsync("PortalUser", "");
+            => await GetStringAsync(PortableProfile.PortalUserKey, "");
 
         public static async Task<string> GetPortalPassAsync()
-            => await GetStringAsync("PortalPass", "");
+            => await GetStringAsync(PortableProfile.PortalPasswordKey, "");
 
         public static async Task SetPortalCredentialsAsync(string user, string pass)
         {
-            await SetStringAsync("PortalUser", user ?? "");
-            await SetStringAsync("PortalPass", pass ?? "");
+            await SetStringAsync(PortableProfile.PortalUserKey, user ?? "");
+            await SetStringAsync(PortableProfile.PortalPasswordKey, pass ?? "");
         }
 
         // Background music (BGM)
@@ -88,14 +87,11 @@ namespace XFiles.Settings
         public static async Task<string> GetBgmFileNameAsync()
             => await GetStringAsync("BgmFileName", "");
 
-        public static async Task SetBgmFileNameAsync(string value)
-            => await SetStringAsync("BgmFileName", value);
-
         public static async Task<string> GetBgmSourceNameAsync()
             => await GetStringAsync("BgmSourceName", "");
 
-        public static async Task SetBgmSourceNameAsync(string value)
-            => await SetStringAsync("BgmSourceName", value);
+        internal static Task SetBgmTrackAsync(string fileName, string sourceName)
+            => MetadataCache.SetBgmTrackAsync(fileName, sourceName);
 
         public static async Task<int> GetBgmVolumeAsync()
             => await GetIntAsync("BgmVolume", 50);

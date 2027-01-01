@@ -145,6 +145,118 @@
         </Setter>
     </Style>
 
+    <!-- App menu and settings -->
+    <SolidColorBrush x:Key="AppMenuScrimBrush" Color="#B80D1117" />
+    <SolidColorBrush x:Key="AppMenuEnabledChipBrush" Color="#204C35" />
+    <SolidColorBrush x:Key="AppMenuDisabledChipBrush" Color="#612E34" />
+    <SolidColorBrush x:Key="LogVerboseChipBrush" Color="#463863" />
+    <SolidColorBrush x:Key="LogDebugChipBrush" Color="#24466C" />
+    <SolidColorBrush x:Key="LogInfoChipBrush" Color="#204C35" />
+    <SolidColorBrush x:Key="LogWarningChipBrush" Color="#654517" />
+    <SolidColorBrush x:Key="LogErrorChipBrush" Color="#612E34" />
+    <SolidColorBrush x:Key="LogFatalChipBrush" Color="#67283F" />
+
+    <Style x:Key="AppMenuPanelStyle" TargetType="Border">
+        <Setter Property="Background" Value="{StaticResource XFilesSurfaceBrush}" />
+        <Setter Property="BorderBrush" Value="{StaticResource XFilesBorderBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="12" />
+    </Style>
+
+    <Style x:Key="AppMenuTitleStyle" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{StaticResource XFilesForegroundBrush}" />
+        <Setter Property="FontFamily" Value="{StaticResource XFilesTitleFont}" />
+        <Setter Property="FontSize" Value="22" />
+    </Style>
+
+    <Style x:Key="AppMenuCaptionStyle" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{StaticResource XFilesTextMutedBrush}" />
+        <Setter Property="FontFamily" Value="{StaticResource XFilesBodyFont}" />
+        <Setter Property="FontSize" Value="13" />
+    </Style>
+
+    <Style x:Key="AppMenuChipTextStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe UI" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{StaticResource XFilesForegroundBrush}" />
+        <Setter Property="HorizontalAlignment" Value="Center" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <Style x:Key="AppMenuSectionStyle" TargetType="TextBlock" BasedOn="{StaticResource AppMenuCaptionStyle}">
+        <Setter Property="Foreground" Value="{StaticResource XFilesAccentBrush}" />
+        <Setter Property="CharacterSpacing" Value="80" />
+    </Style>
+
+    <Style x:Key="AppMenuLabelStyle" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{StaticResource XFilesForegroundBrush}" />
+        <Setter Property="FontFamily" Value="{StaticResource XFilesBodyFont}" />
+        <Setter Property="FontSize" Value="17" />
+        <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+
+    <Style x:Key="AppMenuListStyle" TargetType="ListView" BasedOn="{StaticResource RetroListViewStyle}">
+        <Setter Property="IsItemClickEnabled" Value="True" />
+        <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto" />
+    </Style>
+
+    <Style x:Key="AppMenuLinkStyle" TargetType="HyperlinkButton">
+        <Setter Property="Foreground" Value="{StaticResource XFilesAccentBrush}" />
+        <Setter Property="FontFamily" Value="{StaticResource XFilesBodyFont}" />
+        <Setter Property="FontSize" Value="14" />
+        <Setter Property="Padding" Value="0,4" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="HyperlinkButton">
+                    <ContentPresenter x:Name="LinkContent"
+                                      Background="Transparent"
+                                      Content="{TemplateBinding Content}"
+                                      ContentTemplate="{TemplateBinding ContentTemplate}"
+                                      Padding="{TemplateBinding Padding}"
+                                      FontFamily="{TemplateBinding FontFamily}"
+                                      FontSize="{TemplateBinding FontSize}"
+                                      Foreground="{TemplateBinding Foreground}">
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal" />
+                                <VisualState x:Name="PointerOver">
+                                    <VisualState.Setters>
+                                        <Setter Target="LinkContent.Background" Value="{StaticResource XFilesSurfaceHoverBrush}" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Pressed">
+                                    <VisualState.Setters>
+                                        <Setter Target="LinkContent.Opacity" Value="0.7" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+                    </ContentPresenter>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="AppMenuRowStyle" TargetType="ListViewItem" BasedOn="{StaticResource RetroListViewItemStyle}">
+        <Setter Property="Margin" Value="0,1" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ListViewItem">
+                    <ListViewItemPresenter
+                        Content="{TemplateBinding Content}"
+                        HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                        ContentMargin="0"
+                        PointerOverBackground="{StaticResource XFilesSurfaceHoverBrush}"
+                        SelectedBackground="{StaticResource XFilesHeaderBgBrush}"
+                        SelectedPointerOverBackground="{StaticResource XFilesAccentHoverDarkBrush}"
+                        SelectedForeground="{StaticResource XFilesForegroundBrush}"
+                        SelectionCheckMarkVisualEnabled="False" />
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <!-- ═══ Button (dialog/overlay) ═══ -->
     <Style x:Key="ConfirmDialogButton" TargetType="Button">
         <Setter Property="Background" Value="{StaticResource XFilesSurfaceAltBrush}" />

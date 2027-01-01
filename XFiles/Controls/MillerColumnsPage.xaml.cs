@@ -95,7 +95,8 @@ namespace XFiles.Controls
                         FsCurrentTimeText.Text = Formatting.FormatFsTime(current);
                         FsTotalTimeText.Text = Formatting.FormatFsTime(total);
 
-                        if (!_fsAudioEnded && current >= total - TimeSpan.FromSeconds(0.5))
+                        if (!_fsAudioEnded && FsLoadingSpinner.Visibility != Visibility.Visible &&
+                            current >= total - TimeSpan.FromSeconds(0.5))
                         {
                             _fsAudioEnded = true;
                             Log.Info("FsAudio: position reached end — auto-advancing");
@@ -145,11 +146,17 @@ namespace XFiles.Controls
 
             _ = _navigator.LoadRootAsync();
             RegisterInputHandlers();
+#if DEBUG
+            StartProbe();
+#endif
         }
 
         private void OnUnloaded(object sender, RoutedEventArgs e)
         {
             Log.Dbg("MillerColumnsPage.OnUnloaded");
+#if DEBUG
+            StopProbe();
+#endif
             _navigator.ColumnsChanged -= OnColumnsChanged;
             _navigator.PreviewChanged -= OnPreviewChanged;
             _navigator.LoadingChanged -= OnLoadingChanged;
@@ -194,7 +201,7 @@ namespace XFiles.Controls
 
         private void OnMediaPlayerStateChanged(object sender, EventArgs e)
         {
-            _ = Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
+            RunOnUi(() =>
             {
                 _isMediaPlayerActive = MediaPreview.IsPlayerActive;
                 UpdateMediaPlayerFocusUI();
@@ -348,6 +355,7 @@ namespace XFiles.Controls
             NetworkLocationDialogControl.OnClosed = markOverlayClosed;
             HostKeyDialogControl.OnClosed = markOverlayClosed;
             AlertDialogControl.OnClosed = markOverlayClosed;
+            AppImportDialogControl.OnClosed = markOverlayClosed;
             FileActionSheetControl.OnClosed = markOverlayClosed;
             StartMenuControl.OnClosed = markOverlayClosed;
             SettingsPageControl.OnClosed = markOverlayClosed;
@@ -439,6 +447,7 @@ namespace XFiles.Controls
             Log.Verb("Loading state: {IsLoading}", isLoading);
             RunOnUi(() =>
             {
+                if (MediaPreview.IsAudioMode && MediaPreview.IsPlayerActive) return;
                 if (isLoading)
                 {
                     // Delay the spinner/dim by 120ms so fast local scans (<120ms)
@@ -494,6 +503,7 @@ namespace XFiles.Controls
             int pct = (int)(Math.Clamp(fraction, 0, 1) * 100);
             RunOnUi(() =>
             {
+                if (MediaPreview.IsAudioMode && MediaPreview.IsPlayerActive) return;
                 if (!_showingCacheProgress)
                 {
                     // First progress tick: hide the hover "Press A to browse archive
