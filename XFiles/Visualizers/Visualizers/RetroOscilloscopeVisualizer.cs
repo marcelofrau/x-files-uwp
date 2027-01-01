@@ -53,7 +53,7 @@ namespace XFiles.Visualizers.Visualizers
                 _currentWaveformCount = Math.Min(data.WaveformCount, 2048);
                 Array.Copy(data.Waveform, _currentWaveform, _currentWaveformCount);
 
-                // Copia para o ring buffer de fantasmas
+                // Copy into the ghost trace ring buffer
                 _ghostCounts[_ghostIndex] = _currentWaveformCount;
                 Array.Copy(_currentWaveform, _ghostHistory[_ghostIndex], _currentWaveformCount);
                 _ghostIndex = (_ghostIndex + 1) % GhostFrames;
@@ -64,7 +64,7 @@ namespace XFiles.Visualizers.Visualizers
         {
             if (_device == null || _width == 0 || _height == 0) return;
 
-            // Fundo escuro levemente esverdeado (Tubo CRT desligado)
+            // Dark slightly greenish background (unlit CRT tube)
             ds.Clear(Color.FromArgb(255, 1, 6, 2));
 
             DrawGrid(ds);
@@ -179,9 +179,9 @@ namespace XFiles.Visualizers.Visualizers
 
                 using (var geo = CanvasGeometry.CreatePath(builder))
                 {
-                    // Passada de Brilho Externo (Glow)
+                    // Outer glow pass
                     ds.DrawGeometry(geo, glowGreen, 4.5f);
-                    // Passada do Raio Principal
+                    // Primary beam pass
                     ds.DrawGeometry(geo, phosphorGreen, 1.8f);
                 }
             }

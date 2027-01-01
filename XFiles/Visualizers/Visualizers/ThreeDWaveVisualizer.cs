@@ -13,9 +13,11 @@ namespace XFiles.Visualizers.Visualizers
         private float _width, _height, _time;
 
         // Resolução da grade 3D (colunas x profundidade)
-        private const int GridCols = 36;
-        private const int GridRows = 32;
+        private const int GridCols = 32;
+        private const int GridRows = 26;
         private readonly float[,] _heights = new float[GridCols, GridRows];
+        private readonly float[,] _projX = new float[GridCols, GridRows];
+        private readonly float[,] _projY = new float[GridCols, GridRows];
 
         private readonly float[] _smoothBands = new float[AudioData.BandCount];
         private float _smoothBass;
@@ -82,10 +84,7 @@ namespace XFiles.Visualizers.Visualizers
             float spacingX = 38f;
             float spacingZ = 35f;
 
-            // Guardaremos as coordenadas 2D projetadas na tela
-            var proj = new (float x, float y, float z)[GridCols, GridRows];
-
-            // 2. MATRIZ DE PROJEÇÃO PERSPECTIVA (Chão Mode 7)
+            // 2. MATRIZ DE PROJEÇÃO PERSPECTIVA (Chão Mode 7) — zero per-frame array allocs
             for (int r = 0; r < GridRows; r++)
             {
                 // Z cresce em direção ao horizonte
@@ -100,10 +99,8 @@ namespace XFiles.Visualizers.Visualizers
                     float worldY = cameraHeight - _heights[c, r];
 
                     // Projeção em perspectiva 3D -> 2D
-                    float screenX = cx + (worldX * fov * invZ);
-                    float screenY = cy + (worldY * fov * invZ);
-
-                    proj[c, r] = (screenX, screenY, z);
+                    _projX[c, r] = cx + (worldX * fov * invZ);
+                    _projY[c, r] = cy + (worldY * fov * invZ);
                 }
             }
 
@@ -123,10 +120,7 @@ namespace XFiles.Visualizers.Visualizers
                 // Linhas Horizontais (Largura da grade)
                 for (int c = 0; c < GridCols - 1; c++)
                 {
-                    var p1 = proj[c, r];
-                    var p2 = proj[c + 1, r];
-
-                    ds.DrawLine(p1.x, p1.y, p2.x, p2.y, gridColor, lineThickness);
+                    ds.DrawLine(_projX[c, r], _projY[c, r], _projX[c + 1, r], _projY[c + 1, r], gridColor, lineThickness);
                 }
 
                 // Linhas Longitudinais (Profundidade em direção ao horizonte)
@@ -134,10 +128,7 @@ namespace XFiles.Visualizers.Visualizers
                 {
                     for (int c = 0; c < GridCols; c++)
                     {
-                        var p1 = proj[c, r];
-                        var p2 = proj[c, r + 1];
-
-                        ds.DrawLine(p1.x, p1.y, p2.x, p2.y, gridColor, lineThickness * 0.8f);
+                        ds.DrawLine(_projX[c, r], _projY[c, r], _projX[c, r + 1], _projY[c, r + 1], gridColor, lineThickness * 0.8f);
                     }
                 }
             }
@@ -152,7 +143,6 @@ namespace XFiles.Visualizers.Visualizers
             float vuWidth = _width * 0.55f;
             float startX = cx - vuWidth * 0.5f;
             float barW = vuWidth / vuCount;
-            float barH = 4f;
 
             for (int i = 0; i < vuCount; i++)
             {
@@ -192,7 +182,10 @@ namespace XFiles.Visualizers.Visualizers
             else if (hue < 240) { r = 0; g = x; b = c; }
             else if (hue < 300) { r = x; g = 0; b = c; }
             else { r = c; g = 0; b = x; }
-            return Color.FromArgb(255, (byte)((r + m) * 255), (byte)((g + m) * 255), (byte)((b + m) * 255));
+            return Color.FromArgb(255,
+                (byte)Math.Clamp((r + m) * 255f, 0f, 255f),
+                (byte)Math.Clamp((g + m) * 255f, 0f, 255f),
+                (byte)Math.Clamp((b + m) * 255f, 0f, 255f));
         }
 
         public void ConfigurePipeline(PostProcessPipeline pipeline)

@@ -167,7 +167,7 @@ namespace XFiles.Visualizers.Visualizers
             float waveAmp = r * 0.35f;
             int steps = Math.Min(_circWaveformCount, 60);
             int step = Math.Max(1, _circWaveformCount / steps);
-            var strokeStyle = new CanvasStrokeStyle { StartCap = CanvasCapStyle.Round, EndCap = CanvasCapStyle.Round };
+            var strokeStyle = AudioVisualizerBase.RoundCapStroke;
 
             for (int s = 1; s >= 0; s--)
             {

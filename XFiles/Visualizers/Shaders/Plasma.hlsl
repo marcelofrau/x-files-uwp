@@ -67,9 +67,9 @@ float4 main(float2 pos : SV_Position) : SV_Target
     // Beat response: saturation pulse
     float saturation = 0.7 + 0.3 * uBeat;
 
-    // Brightness from overall energy
+    // Brightness from overall energy (clamped below 0.78 to avoid pure-white washout)
     float avgEnergy = (bassEnergy + midEnergy + trebleEnergy) / 3.0;
-    float brightness = 0.5 + 0.5 * avgEnergy;
+    float brightness = 0.45 + 0.32 * saturate(avgEnergy);
 
     float3 color = HslToRgb(hue, saturation, brightness);
 

@@ -98,9 +98,9 @@ namespace XFiles.Visualizers.Visualizers
             for (int ring = 1; ring <= 5; ring++)
             {
                 float ringR = minDim * 0.08f * ring * (1f + _smoothBass * 0.3f);
-                float hue = (ring * 0.12f + _time * 0.06f) % 1.0f;
+                float hue = ((ring * 0.12f + _time * 0.06f) % 1.0f) * 360f;
                 Color c = HslToRgb(hue, 0.8f, 0.3f + _smoothBeat * 0.2f);
-                byte a = (byte)(30 + _smoothBeat * 40);
+                byte a = (byte)Math.Clamp(30 + _smoothBeat * 40, 0, 255);
                 ds.DrawCircle(cx, cy, ringR, Color.FromArgb(a, c.R, c.G, c.B), 1.5f);
             }
 
@@ -110,9 +110,9 @@ namespace XFiles.Visualizers.Visualizers
             for (int i = 0; i < spokeCount; i++)
             {
                 float angle = (float)i / spokeCount * 2f * (float)Math.PI + rotAngle;
-                float hue = ((float)i / spokeCount + _time * 0.05f) % 1.0f;
+                float hue = (((float)i / spokeCount + _time * 0.05f) % 1.0f) * 360f;
                 Color c = HslToRgb(hue, 0.7f, 0.35f);
-                byte a = (byte)(20 + _smoothBeat * 25);
+                byte a = (byte)Math.Clamp(20 + _smoothBeat * 25, 0, 255);
 
                 float len = minDim * 0.45f * (1f + _smoothBass * 0.2f);
                 float x1 = cx + (float)Math.Cos(angle) * minDim * 0.06f;
@@ -124,9 +124,9 @@ namespace XFiles.Visualizers.Visualizers
 
             // Central glow that pulses with beat
             float glowR = minDim * 0.12f * (1f + _smoothBeat * 0.5f);
-            float glowHue = (_time * 0.08f) % 1.0f;
+            float glowHue = ((_time * 0.08f) % 1.0f) * 360f;
             Color glowC = HslToRgb(glowHue, 0.9f, 0.4f);
-            byte glowA = (byte)(15 + _smoothBeat * 30);
+            byte glowA = (byte)Math.Clamp(15 + _smoothBeat * 30, 0, 255);
             ds.FillCircle(cx, cy, glowR, Color.FromArgb(glowA, glowC.R, glowC.G, glowC.B));
         }
 
@@ -151,7 +151,10 @@ namespace XFiles.Visualizers.Visualizers
             else if (h < 240) { r = 0; g = x; b = c; }
             else if (h < 300) { r = x; g = 0; b = c; }
             else { r = c; g = 0; b = x; }
-            return Color.FromArgb(255, (byte)((r + m) * 255), (byte)((g + m) * 255), (byte)((b + m) * 255));
+            return Color.FromArgb(255,
+                (byte)Math.Clamp((r + m) * 255f, 0f, 255f),
+                (byte)Math.Clamp((g + m) * 255f, 0f, 255f),
+                (byte)Math.Clamp((b + m) * 255f, 0f, 255f));
         }
 
         public void ConfigurePipeline(PostProcessPipeline pipeline)

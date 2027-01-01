@@ -2,7 +2,6 @@ using System;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.Geometry;
 using Microsoft.Graphics.Canvas.Text;
-using Windows.Foundation;
 using Windows.UI;
 
 namespace XFiles.Visualizers.Visualizers
@@ -23,9 +22,8 @@ namespace XFiles.Visualizers.Visualizers
         private const float Damping = 12f;
         private const float InputGain = 0.85f;
 
-        // --- Objetos reutiliz�veis (Zero GC Allocations no Draw) ---
+        // Reusable objects (zero per-frame GC allocations in Draw)
         private CanvasTextFormat _labelFormat;
-        private CanvasTextFormat _scaleTextFormat;
         private CanvasStrokeStyle _roundCapStroke;
 
         public void Initialize(CanvasDevice device)
@@ -38,13 +36,6 @@ namespace XFiles.Visualizers.Visualizers
                 HorizontalAlignment = CanvasHorizontalAlignment.Center,
                 VerticalAlignment = CanvasVerticalAlignment.Center,
                 FontWeight = Windows.UI.Text.FontWeights.Bold
-            };
-
-            _scaleTextFormat = new CanvasTextFormat
-            {
-                FontSize = 10f,
-                HorizontalAlignment = CanvasHorizontalAlignment.Center,
-                VerticalAlignment = CanvasVerticalAlignment.Center
             };
 
             _roundCapStroke = new CanvasStrokeStyle
@@ -80,7 +71,7 @@ namespace XFiles.Visualizers.Visualizers
             vel += force * dt;
             pos += vel * dt;
 
-            // Batentes f�sicos do VU meter
+            // Physical VU meter end stops
             if (pos < -0.05f) { pos = -0.05f; vel = Math.Max(0, vel * -0.2f); }
             if (pos > 1.08f) { pos = 1.08f; vel = Math.Min(0, vel * -0.2f); }
         }
@@ -89,7 +80,7 @@ namespace XFiles.Visualizers.Visualizers
         {
             if (_device == null || _width == 0 || _height == 0) return;
 
-            // Gabinete de madeira / chassi escuro
+            // Dark wooden / chassis enclosure
             ds.Clear(Color.FromArgb(255, 14, 11, 9));
 
             float meterW = _width * 0.29f;
@@ -99,9 +90,8 @@ namespace XFiles.Visualizers.Visualizers
             float startX = (_width - totalW) * 0.5f;
             float meterY = (_height - meterH) * 0.48f;
 
-            // Atualiza tamanho das fontes proporcionalmente
+            // Scale font proportionally to meter width
             _labelFormat.FontSize = meterW * 0.075f;
-            _scaleTextFormat.FontSize = meterW * 0.045f;
 
             DrawOneMeter(ds, startX, meterY, meterW, meterH, _needleBass, "LOW / BASS");
             DrawOneMeter(ds, startX + meterW + spacing, meterY, meterW, meterH, _needleMid, "MID");
@@ -114,25 +104,24 @@ namespace XFiles.Visualizers.Visualizers
         {
             float cornerR = w * 0.04f;
 
-            // 1. Moldura Externa (Bezel)
+            // 1. Outer bezel
             ds.FillRoundedRectangle(x, y, w, h, cornerR, cornerR, Color.FromArgb(255, 28, 24, 20));
             ds.DrawRoundedRectangle(x, y, w, h, cornerR, cornerR, Color.FromArgb(255, 55, 48, 40), 2f);
 
-            // 2. Dial Backplate (Fundo estilo Papel Vintage Vintage Cream/Amber)
+            // 2. Dial backplate (vintage cream/amber paper)
             float inset = w * 0.05f;
             float faceX = x + inset, faceY = y + inset;
             float faceW = w - inset * 2, faceH = h - inset * 2;
 
-            // Cor do mostrador com backlight simulado
             Color faceColor = Color.FromArgb(255, 245, 228, 170);
             ds.FillRoundedRectangle(faceX, faceY, faceW, faceH, cornerR, cornerR, faceColor);
 
-            // 3. Geometria do Pivô da Agulha (Base Centralizada na parte inferior)
+            // 3. Needle pivot geometry (centered near bottom)
             float pivotX = x + w * 0.5f;
             float pivotY = y + h * 0.78f;
             float needleLen = h * 0.62f;
 
-            // Varredura de ângulo realista: 0.0 = -126° | 1.0 = -54° (centro em -90° = straight up)
+            // Realistic sweep: 0.0 = -126 deg | 1.0 = -54 deg (center at -90 deg = straight up)
             float minAngle = -126f;
             float maxAngle = -54f;
             float currentAngle = minAngle + Math.Clamp(needlePos, 0f, 1.1f) * (maxAngle - minAngle);
@@ -141,10 +130,10 @@ namespace XFiles.Visualizers.Visualizers
             float tipX = pivotX + MathF.Cos(rad) * needleLen;
             float tipY = pivotY + MathF.Sin(rad) * needleLen;
 
-            // 4. Arco da Escala VU
+            // 4. VU scale arc
             DrawScaleArc(ds, pivotX, pivotY, needleLen * 0.82f);
 
-            // 5. Alerta Red Zone (Peak Flash no fundo)
+            // 5. Red-zone peak alert flash
             if (needlePos > 0.85f)
             {
                 float factor = (needlePos - 0.85f) / 0.25f;
@@ -152,22 +141,22 @@ namespace XFiles.Visualizers.Visualizers
                 ds.FillRoundedRectangle(faceX, faceY, faceW, faceH, cornerR, cornerR, Color.FromArgb(alpha, 255, 30, 10));
             }
 
-            // 6. Desenho da Agulha
+            // 6. Needle body
             Color needleBase = Color.FromArgb(255, 25, 25, 25);
             ds.DrawLine(pivotX, pivotY, tipX, tipY, needleBase, 3f, _roundCapStroke);
 
-            // Ponta vermelha (último terço da agulha)
+            // Red tip (last 40% of the needle)
             float redStartT = 0.6f;
             float redStartX = pivotX + (tipX - pivotX) * redStartT;
             float redStartY = pivotY + (tipY - pivotY) * redStartT;
             ds.DrawLine(redStartX, redStartY, tipX, tipY, Color.FromArgb(255, 220, 30, 15), 2f, _roundCapStroke);
 
-            // 7. Capa do Pivô (Pino Preto Analógico)
+            // 7. Pivot cap
             float pivotR = w * 0.045f;
             ds.FillCircle(pivotX, y + h * 0.78f, pivotR, Color.FromArgb(255, 35, 32, 30));
             ds.DrawCircle(pivotX, y + h * 0.78f, pivotR, Color.FromArgb(255, 70, 65, 60), 1f);
 
-            // 8. R�tulo da Banda
+            // 8. Band label
             float labelY = y + h * 0.60f;
             ds.DrawText(label, pivotX, labelY, Color.FromArgb(220, 60, 50, 40), _labelFormat);
         }
@@ -204,7 +193,7 @@ namespace XFiles.Visualizers.Visualizers
 
         private void DrawIncandescentGlow(CanvasDrawingSession ds)
         {
-            // Ilumina��o quente por l�mpadas incandescente sobre o chassi
+            // Warm incandescent lamp glow across the chassis
             float glow = 0.4f + _smoothBeat * 0.3f;
             byte a = (byte)Math.Clamp((int)(12 * glow), 0, 255);
             Color warmGlow = Color.FromArgb(a, 255, 180, 80);
@@ -217,7 +206,6 @@ namespace XFiles.Visualizers.Visualizers
         public void Dispose()
         {
             _labelFormat?.Dispose();
-            _scaleTextFormat?.Dispose();
             _roundCapStroke?.Dispose();
             _device = null;
         }

@@ -62,11 +62,11 @@ namespace XFiles.Visualizers.Visualizers
                 if (_smoothBands[i] >= _peakHeights[i])
                 {
                     _peakHeights[i] = _smoothBands[i];
-                    _peakVelocities[i] = 0f; // Trava instantânea no topo
+                    _peakVelocities[i] = 0f; // Instant peak hold at the top
                 }
                 else
                 {
-                    // Queda por gravidade estilo mecânico/físico
+                    // Mechanical gravity-driven peak falloff
                     _peakVelocities[i] += Gravity * dt;
                     _peakHeights[i] -= _peakVelocities[i] * dt;
                     if (_peakHeights[i] < 0f) _peakHeights[i] = 0f;
@@ -78,7 +78,7 @@ namespace XFiles.Visualizers.Visualizers
         {
             if (_device == null || _width == 0 || _height == 0) return;
 
-            // Fundo escuro do chassi do aparelho (dark charcoal)
+            // Dark charcoal hardware chassis background
             ds.Clear(Color.FromArgb(255, 14, 15, 18));
 
             float panelX = _width * 0.02f;
@@ -99,11 +99,11 @@ namespace XFiles.Visualizers.Visualizers
 
         private void DrawPanel(CanvasDrawingSession ds, float x, float y, float w, float h)
         {
-            // Moldura rebaixada do painel de vidro/acrílico
+            // Recessed glass/acrylic faceplate frame
             ds.DrawRectangle(x, y, w, h, Color.FromArgb(255, 35, 38, 44), 2.0f);
             ds.FillRectangle(x + 2f, y + 2f, w - 4f, h - 4f, Color.FromArgb(255, 20, 22, 26));
 
-            // Serigrafia vintage dos canais (cinza serigrafado matte)
+            // Vintage matte gray channel silkscreen labels
             Color silkColor = Color.FromArgb(255, 130, 135, 145);
             float channelLabelY = y + _height * 0.045f;
 
@@ -139,7 +139,7 @@ namespace XFiles.Visualizers.Visualizers
                     bool isLit = s < litSegments;
                     bool isPeak = (s == peakSeg && peakSeg > 0);
 
-                    // Cores físicas estilo LED/VFD
+                    // Physical LED/VFD segment palette
                     Color segColor = GetClassicLEDColor(ratio, isLit || isPeak);
 
                     ds.FillRectangle(x, y, colW, segH, segColor);
@@ -148,20 +148,20 @@ namespace XFiles.Visualizers.Visualizers
         }
 
         /// <summary>
-        /// Paleta de cores sólida/matte baseada em displays VFD e LEDs retro.
+        /// Solid/matte color palette inspired by retro VFD and LED displays.
         /// </summary>
         private static Color GetClassicLEDColor(float ratio, bool active)
         {
             if (active)
             {
-                // Verde Hi-Fi clássico / Amarelo Âmbar / Vermelho Sobrio
-                if (ratio < 0.60f) return Color.FromArgb(255, 40, 190, 90);   // Verde VFD
-                if (ratio < 0.85f) return Color.FromArgb(255, 230, 170, 30);  // Amarelo/Laranja Vintage
-                return Color.FromArgb(255, 220, 50, 45);                      // Vermelho dB Over
+                // Classic Hi-Fi green / vintage amber / muted red peak
+                if (ratio < 0.60f) return Color.FromArgb(255, 40, 190, 90);   // VFD green
+                if (ratio < 0.85f) return Color.FromArgb(255, 230, 170, 30);  // Vintage amber/yellow
+                return Color.FromArgb(255, 220, 50, 45);                      // Over-dB red
             }
             else
             {
-                // Fundo do segmento desligado (silhueta opaca de plástico/vidro)
+                // Unlit segment silhouette (opaque plastic/glass backing)
                 if (ratio < 0.60f) return Color.FromArgb(255, 18, 38, 25);
                 if (ratio < 0.85f) return Color.FromArgb(255, 40, 32, 15);
                 return Color.FromArgb(255, 40, 18, 18);
@@ -185,7 +185,7 @@ namespace XFiles.Visualizers.Visualizers
 
         public void ConfigurePipeline(PostProcessPipeline pipeline)
         {
-            // Sem Bloom para manter o aspecto focado, opaco e direto da serigrafia de hardware antigo
+            // Keep bloom disabled to preserve the crisp, matte hardware faceplate look
             pipeline.BloomAmount = 0.0f;
             pipeline.BloomBlur = 0.0f;
             pipeline.BloomThreshold = 1.0f;

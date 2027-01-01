@@ -25,7 +25,7 @@ namespace XFiles.Visualizers.Visualizers
 
         private float[,] _trailX, _trailY;
         private int _trailHead;
-        private const int TrailDepth = 35;
+        private const int TrailDepth = 16;
         private readonly float[] _frameX = new float[PointsPerSegment];
         private readonly float[] _frameY = new float[PointsPerSegment];
         private readonly float[] _frameA = new float[PointsPerSegment];
@@ -49,20 +49,26 @@ namespace XFiles.Visualizers.Visualizers
 
         public void Update(AudioData data, TimeSpan elapsed)
         {
+            if (data.BandLevels == null || data.BandLevels.Length == 0) return;
             _time = data.Time;
-            float dt = (float)elapsed.TotalSeconds;
+            float dt = Math.Clamp((float)elapsed.TotalSeconds, 0.001f, 0.1f);
 
+            int n = data.BandLevels.Length;
             float bass = 0, mid = 0, treble = 0, avg = 0;
-            for (int i = 0; i < 6; i++) bass += data.BandLevels[i]; bass /= 6f;
-            for (int i = 10; i < 16; i++) mid += data.BandLevels[i]; mid /= 6f;
-            for (int i = 20; i < 26; i++) treble += data.BandLevels[i]; treble /= 6f;
-            for (int i = 0; i < AudioData.BandCount; i++) avg += data.BandLevels[i]; avg /= AudioData.BandCount;
+            int b6 = Math.Clamp(n, 0, 6);
+            int m6 = Math.Clamp(n - 10, 0, 6);
+            int t6 = Math.Clamp(n - 20, 0, 6);
+            for (int i = 0; i < b6; i++) bass += data.BandLevels[i]; bass /= Math.Max(1, b6);
+            for (int i = 10; i < 10 + m6; i++) mid += data.BandLevels[i]; mid /= Math.Max(1, m6);
+            for (int i = 20; i < 20 + t6; i++) treble += data.BandLevels[i]; treble /= Math.Max(1, t6);
+            int bc = Math.Min(AudioData.BandCount, n);
+            for (int i = 0; i < bc; i++) avg += data.BandLevels[i]; avg /= Math.Max(1, bc);
             _smoothBass += (bass - _smoothBass) * AudioSmooth;
             _smoothMid += (mid - _smoothMid) * AudioSmooth;
             _smoothTreble += (treble - _smoothTreble) * AudioSmooth;
             _smoothBeat += (data.Beat - _smoothBeat) * 0.4f;
             _smoothAvg += (avg - _smoothAvg) * AudioSmooth;
-            for (int i = 0; i < AudioData.BandCount; i++)
+            for (int i = 0; i < bc; i++)
                 _smoothBands[i] += (data.BandLevels[i] - _smoothBands[i]) * AudioSmooth;
 
             _rotation += (0.5f + _smoothBass * 2f + _smoothBeat * 1.5f) * dt;
@@ -80,16 +86,12 @@ namespace XFiles.Visualizers.Visualizers
 
             ComputeCurrentFrame(_frameX, _frameY, _frameA);
 
-            for (int t = TrailDepth - 1; t > 0; t--)
-                for (int p = 0; p < PointsPerSegment; p++)
-                {
-                    _trailX[t, p] = _trailX[t - 1, p];
-                    _trailY[t, p] = _trailY[t - 1, p];
-                }
+            // O(1) ring buffer write (no 2D array copy per frame)
+            _trailHead = (_trailHead + 1) % TrailDepth;
             for (int p = 0; p < PointsPerSegment; p++)
             {
-                _trailX[0, p] = _frameX[p];
-                _trailY[0, p] = _frameY[p];
+                _trailX[_trailHead, p] = _frameX[p];
+                _trailY[_trailHead, p] = _frameY[p];
             }
 
             UpdateParticles(dt);
@@ -102,23 +104,24 @@ namespace XFiles.Visualizers.Visualizers
 
             float cx = _width * 0.5f + _driftX, cy = _height * 0.5f + _driftY;
 
-            for (int t = TrailDepth - 1; t >= 0; t--)
+            var strokeStyle = AudioVisualizerBase.RoundCapStroke;
+            for (int ageIdx = TrailDepth - 1; ageIdx >= 0; ageIdx--)
             {
-                float age = (float)t / TrailDepth;
+                int slot = (_trailHead - ageIdx + TrailDepth) % TrailDepth;
+                float age = (float)ageIdx / TrailDepth;
                 float alpha = (1f - age) * 0.6f;
                 float hue = (_time * 0.05f + age * 0.25f + _smoothBeat * 0.1f) % 1.0f;
                 float lum = 0.25f + (1f - age) * 0.5f + _smoothBeat * 0.15f;
                 Color c = HslToRgb(hue, 0.9f, lum);
-                byte a = (byte)(alpha * 255);
+                byte a = (byte)Math.Clamp(alpha * 255f, 0f, 255f);
                 float thickness = (1.5f + (1f - age) * 5f) * (1f + _smoothBeat * 0.8f + _smoothBass * 0.5f);
 
-                var strokeStyle = AudioVisualizerBase.RoundCapStroke;
                 for (int p = 0; p < PointsPerSegment - 1; p++)
                 {
                     float fade = 0.5f + 0.5f * _frameA[p];
-                    byte pa = (byte)(a * fade);
-                    ds.DrawLine(_trailX[t, p], _trailY[t, p],
-                        _trailX[t, p + 1], _trailY[t, p + 1],
+                    byte pa = (byte)Math.Clamp(a * fade, 0f, 255f);
+                    ds.DrawLine(_trailX[slot, p], _trailY[slot, p],
+                        _trailX[slot, p + 1], _trailY[slot, p + 1],
                         Color.FromArgb(pa, c.R, c.G, c.B), thickness, strokeStyle);
                 }
             }
@@ -264,7 +267,10 @@ namespace XFiles.Visualizers.Visualizers
             else if (hue < 240) { r = 0; g = x; b = c; }
             else if (hue < 300) { r = x; g = 0; b = c; }
             else { r = c; g = 0; b = x; }
-            return Color.FromArgb(255, (byte)((r + m) * 255), (byte)((g + m) * 255), (byte)((b + m) * 255));
+            return Color.FromArgb(255,
+                (byte)Math.Clamp((r + m) * 255f, 0f, 255f),
+                (byte)Math.Clamp((g + m) * 255f, 0f, 255f),
+                (byte)Math.Clamp((b + m) * 255f, 0f, 255f));
         }
 
         public void ConfigurePipeline(PostProcessPipeline pipeline)

@@ -37,7 +37,17 @@ namespace XFiles.Visualizers
             typeof(Visualizers.ComancheVisualizer),
             typeof(Visualizers.SynthwaveVuMeterVisualizer),
             typeof(Visualizers.ClassicVUMeterVisualizer),
-            typeof(Visualizers.NightCityVisualizer)
+            typeof(Visualizers.NightCityVisualizer),
+            typeof(Visualizers.NeonHarborVisualizer),
+            typeof(Visualizers.BokehDuskVisualizer),
+            typeof(Visualizers.FireflyBokehVisualizer),
+            typeof(Visualizers.LightTrailsVisualizer),
+            typeof(Visualizers.CrystalCaveVisualizer),
+            typeof(Visualizers.VoxelCanyonVisualizer),
+            typeof(Visualizers.FloatingVoxelIslandVisualizer),
+            typeof(Visualizers.LowPolyMountainsVisualizer),
+            typeof(Visualizers.ThreeDOClassicVisualizer),
+            typeof(Visualizers.RealTunnelVisualizer)
         };
 
         public static int Count => VisualizerTypes.Length;
@@ -85,6 +95,16 @@ namespace XFiles.Visualizers
                 case AudioFullscreenMode.SynthwaveVuMeter: index = 28; break;
                 case AudioFullscreenMode.ClassicVUMeter: index = 29; break;
                 case AudioFullscreenMode.NightCity: index = 30; break;
+                case AudioFullscreenMode.NeonHarbor: index = 31; break;
+                case AudioFullscreenMode.BokehDusk: index = 32; break;
+                case AudioFullscreenMode.FireflyBokeh: index = 33; break;
+                case AudioFullscreenMode.LightTrails: index = 34; break;
+                case AudioFullscreenMode.CrystalCave: index = 35; break;
+                case AudioFullscreenMode.VoxelCanyon: index = 36; break;
+                case AudioFullscreenMode.VoxelArchipelago: index = 37; break;
+                case AudioFullscreenMode.LowPolyPeaks: index = 38; break;
+                case AudioFullscreenMode.ThreeDOClassic: index = 39; break;
+                case AudioFullscreenMode.RealTunnel: index = 40; break;
                 default: index = -1; break;
             }
             if (index < 0 || index >= VisualizerTypes.Length)

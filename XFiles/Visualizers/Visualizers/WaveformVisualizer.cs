@@ -3,29 +3,22 @@ using System.Numerics;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.Brushes;
 using Microsoft.Graphics.Canvas.Geometry;
-using Windows.Foundation;
 using Windows.UI;
 
 namespace XFiles.Visualizers.Visualizers
 {
-    // Melhorias em rela��o � vers�o anterior:
-    // 1. Sample caching: GetSample() era chamado ~9x por �ndice por frame. Agora �
-    //    resolvido uma vez por frame num array fixo (FixedSampleCount), reamostrado
-    //    do buffer bruto � desacopla a resolu��o visual do tamanho do buffer de �udio.
-    // 2. Trail temporal: guarda os �ltimos N frames reamostrados e desenha como
-    //    camadas ascendentes com alpha/hue decrescente. Isso d� profundidade real
-    //    (hist�rico do som), em vez de duplicatas est�ticas da mesma amostra.
-    // 3. Preenchimento em gradiente sob a onda principal via CanvasLinearGradientBrush.
-    // 4. CanvasStrokeStyle est�tico (evita aloca��o por chamada).
-    // 5. Amplitude base e idle state aumentados � o estado parado agora tem uma
-    //    respira��o percept�vel em vez de ficar quase reto.
+    // Waveform visualizer:
+    // 1. Sample caching: resolves resampled audio once per frame into FixedSampleCount.
+    // 2. Temporal trail: keeps the last N resampled frames as ascending depth layers.
+    // 3. Gradient fill under the primary waveform.
+    // 4. Shared static CanvasStrokeStyle (zero per-call allocation).
+    // 5. Gentle idle animation when silent.
     public sealed class WaveformVisualizer : IAudioVisualizer
     {
         public string Name => "Waveform";
         public string Id => "waveform";
 
-        private static readonly CanvasStrokeStyle RoundCap =
-            new CanvasStrokeStyle { StartCap = CanvasCapStyle.Round, EndCap = CanvasCapStyle.Round };
+        private static readonly CanvasStrokeStyle RoundCap = AudioVisualizerBase.RoundCapStroke;
 
         private const int FixedSampleCount = 96;
         private const int TrailFrames = 5;
@@ -40,10 +33,10 @@ namespace XFiles.Visualizers.Visualizers
         private const float SmoothFactor = 0.35f;
         private float _activity;
 
-        // Buffer fixo reamostrado, usado para desenho (independe do tamanho do FFT/waveform).
+        // Resampled fixed buffer used for drawing (decoupled from raw FFT/waveform length).
         private readonly float[] _sampleCache = new float[FixedSampleCount];
 
-        // Ring buffer de frames anteriores para o trail.
+        // Ring buffer of previous frames for the temporal trail.
         private readonly float[][] _trail = CreateTrailBuffer();
         private int _trailHead;
 
@@ -89,8 +82,7 @@ namespace XFiles.Visualizers.Visualizers
             PushTrail();
         }
 
-        // Resolve GetSample() uma vez por �ndice fixo e cacheia � usado por todos os
-        // m�todos de desenho no lugar de recalcular.
+        // Resolve GetSample() once per fixed index and cache for all draw passes.
         private void BuildFrameSamples()
         {
             for (int i = 0; i < FixedSampleCount; i++)
@@ -136,10 +128,8 @@ namespace XFiles.Visualizers.Visualizers
         {
             float cx = _width * 0.5f, cy = _height * 0.5f;
             float radius = Math.Max(_width, _height) * 0.7f;
-            var inner = CanvasGeometry.CreateEllipse(ds, cx, cy, radius * 0.4f, radius * 0.4f);
-            ds.FillGeometry(inner, Color.FromArgb(48, 0, 40, 60));
-            var outer = CanvasGeometry.CreateEllipse(ds, cx, cy, radius, radius);
-            ds.FillGeometry(outer, Color.FromArgb(24, 0, 20, 30));
+            ds.FillEllipse(cx, cy, radius * 0.4f, radius * 0.4f, Color.FromArgb(48, 0, 40, 60));
+            ds.FillEllipse(cx, cy, radius, radius, Color.FromArgb(24, 0, 20, 30));
         }
 
         private void DrawCenterGuide(CanvasDrawingSession ds)
@@ -158,8 +148,7 @@ namespace XFiles.Visualizers.Visualizers
                 Color.FromArgb(bassA, 60, 120, 120), 1f);
         }
 
-        // Camadas ascendentes de frames anteriores � d� o efeito de "hist�rico" do
-        // som subindo, em vez de linhas duplicadas na mesma posi��o.
+        // Ascending layers from previous frames give depth to the audio history.
         private void DrawTrail(CanvasDrawingSession ds)
         {
             float centerY = _height * 0.40f;
@@ -192,7 +181,7 @@ namespace XFiles.Visualizers.Visualizers
             }
         }
 
-        // Preenchimento em gradiente sob a onda principal, tingido pela energia de graves/m�dios.
+        // Gradient fill under the primary waveform, tinted by bass/mid energy.
         private void DrawWaveformFill(CanvasDrawingSession ds)
         {
             float centerY = _height * 0.40f;
@@ -206,31 +195,32 @@ namespace XFiles.Visualizers.Visualizers
             var top = HslToRgb(hue, 0.85f, 0.55f);
             var bottom = HslToRgb((hue + 0.5f) % 1f, 0.7f, 0.4f);
 
-            var builder = new CanvasPathBuilder(ds);
-            builder.BeginFigure(startX, centerY - _sampleCache[0] * _height * 0.30f);
-            for (int i = 1; i < FixedSampleCount; i++)
+            using (var builder = new CanvasPathBuilder(ds))
             {
-                float x = startX + i * step;
-                float y = centerY - _sampleCache[i] * _height * 0.30f;
-                builder.AddLine(x, y);
-            }
-            builder.AddLine(startX + waveWidth, centerY + 60f);
-            builder.AddLine(startX, centerY + 60f);
-            builder.EndFigure(CanvasFigureLoop.Closed);
-            var geometry = CanvasGeometry.CreatePath(builder);
-            builder.Dispose();
+                builder.BeginFigure(startX, centerY - _sampleCache[0] * _height * 0.30f);
+                for (int i = 1; i < FixedSampleCount; i++)
+                {
+                    float x = startX + i * step;
+                    float y = centerY - _sampleCache[i] * _height * 0.30f;
+                    builder.AddLine(x, y);
+                }
+                builder.AddLine(startX + waveWidth, centerY + 60f);
+                builder.AddLine(startX, centerY + 60f);
+                builder.EndFigure(CanvasFigureLoop.Closed);
 
-            byte alphaTop = (byte)(70 * act);
-            byte alphaBottom = 0;
-            var brush = new CanvasLinearGradientBrush(
-                ds, Color.FromArgb(alphaTop, top.R, top.G, top.B),
-                Color.FromArgb(alphaBottom, bottom.R, bottom.G, bottom.B))
-            {
-                StartPoint = new Vector2(0, centerY - _height * 0.30f),
-                EndPoint = new Vector2(0, centerY + 60f)
-            };
-            ds.FillGeometry(geometry, brush);
-            brush.Dispose();
+                byte alphaTop = (byte)(70 * act);
+                using (var geometry = CanvasGeometry.CreatePath(builder))
+                using (var brush = new CanvasLinearGradientBrush(
+                    ds, Color.FromArgb(alphaTop, top.R, top.G, top.B),
+                    Color.FromArgb(0, bottom.R, bottom.G, bottom.B))
+                {
+                    StartPoint = new Vector2(0, centerY - _height * 0.30f),
+                    EndPoint = new Vector2(0, centerY + 60f)
+                })
+                {
+                    ds.FillGeometry(geometry, brush);
+                }
+            }
         }
 
         private void DrawWaveform(CanvasDrawingSession ds)
@@ -308,7 +298,7 @@ namespace XFiles.Visualizers.Visualizers
                 float t = (float)i / (FixedSampleCount - 1);
                 float hue = (0.55f + t * 0.15f + _time * 0.02f) % 1f;
                 var col = HslToRgb(hue, 0.8f, 0.5f + amp * 0.3f);
-                byte a = (byte)(120 * Math.Min(1f, _activity * 4f) + (byte)(amp * 100));
+                byte a = (byte)Math.Clamp(120f * Math.Min(1f, _activity * 4f) + amp * 100f, 0f, 255f);
                 float thick = baseThick * (0.8f + 0.4f * Math.Abs(s0));
                 ds.DrawLine(x1, y1, x2, y2, Color.FromArgb(a, col.R, col.G, col.B), thick, RoundCap);
             }

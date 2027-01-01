@@ -1,5 +1,7 @@
 using System;
+using System.Numerics;
 using Microsoft.Graphics.Canvas;
+using Microsoft.Graphics.Canvas.Brushes;
 using Microsoft.Graphics.Canvas.Geometry;
 using Windows.UI;
 
@@ -11,6 +13,7 @@ namespace XFiles.Visualizers.Visualizers
         public string Id => "xbox360-boot";
 
         private CanvasDevice _device;
+        private CanvasLinearGradientBrush _bgBrush;
         private float _width, _height, _time;
         private float _cx, _cy, _radius;
 
@@ -94,18 +97,28 @@ namespace XFiles.Visualizers.Visualizers
         private void DrawBackground(CanvasDrawingSession ds)
         {
             float beatFlash = _smoothBeat > 0.3f ? _smoothBeat * 0.15f : 0f;
-            for (int y = 0; y < _height; y += 2)
+            float energy = 0.6f + _smoothAvg * 0.4f;
+            if (_bgBrush == null && _device != null)
             {
-                float t = y / _height;
-                float invT = 1f - t;
-                byte r = (byte)Math.Min(255, (int)((5 + invT * 20 + beatFlash * 30) * (0.6f + _smoothAvg * 0.4f)));
-                byte g = (byte)Math.Min(255, (int)((20 + invT * 50 + _smoothBass * 20 + beatFlash * 40) * (0.6f + _smoothAvg * 0.4f)));
-                byte b = (byte)Math.Min(255, (int)((3 + invT * 15) * (0.6f + _smoothAvg * 0.4f)));
-                ds.DrawLine(0, y, _width, y, Color.FromArgb(255, r, g, b));
+                _bgBrush = new CanvasLinearGradientBrush(_device,
+                    Color.FromArgb(255, 25, 70, 18),
+                    Color.FromArgb(255, 5, 20, 3));
+            }
+            if (_bgBrush != null)
+            {
+                _bgBrush.StartPoint = new Vector2(0, 0);
+                _bgBrush.EndPoint = new Vector2(0, _height);
+                _bgBrush.Opacity = Math.Clamp(energy + beatFlash * 0.4f, 0.35f, 1f);
+                ds.Clear(Color.FromArgb(255, 2, 8, 2));
+                ds.FillRectangle(0, 0, _width, _height, _bgBrush);
+            }
+            else
+            {
+                ds.Clear(Color.FromArgb(255, 5, 20, 3));
             }
 
             float glowR = _radius * 3f * (1f + _smoothBass * 0.4f + _smoothBeat * 0.3f);
-            byte glowA = (byte)Math.Min(200, (int)(30 + _smoothBeat * 60 + _smoothBass * 30));
+            byte glowA = (byte)Math.Clamp((int)(30 + _smoothBeat * 60 + _smoothBass * 30), 0, 200);
             ds.FillCircle(_cx, _cy, glowR, Color.FromArgb(glowA, 30, 180, 30));
         }
 
@@ -142,7 +155,7 @@ namespace XFiles.Visualizers.Visualizers
 
                 float varLen = rayLength * (0.4f + bandVal * 1.2f + beatFlash * 0.5f);
                 float baseAlpha = 0.15f + bandVal * 0.5f + beatFlash * 0.3f;
-                byte a = (byte)(baseAlpha * 200);
+                byte a = (byte)Math.Clamp(baseAlpha * 200f, 0f, 255f);
 
                 float sin = MathF.Sin(angle);
                 float cos = MathF.Cos(angle);
@@ -158,11 +171,11 @@ namespace XFiles.Visualizers.Visualizers
         private void DrawSphereGlow(CanvasDrawingSession ds)
         {
             float pulseR = _radius * (1.4f + _smoothBass * 0.5f + _smoothBeat * 0.4f);
-            byte alpha = (byte)(40 + _smoothBeat * 60 + _smoothBass * 30);
+            byte alpha = (byte)Math.Clamp(40 + _smoothBeat * 60 + _smoothBass * 30, 0, 255);
             ds.FillCircle(_cx, _cy, pulseR, Color.FromArgb(alpha, 180, 255, 180));
 
             float innerR = _radius * 1.1f;
-            byte innerA = (byte)(60 + _smoothBeat * 50);
+            byte innerA = (byte)Math.Clamp(60 + _smoothBeat * 50, 0, 255);
             ds.FillCircle(_cx, _cy, innerR, Color.FromArgb(innerA, 220, 255, 220));
         }
 
@@ -204,8 +217,8 @@ namespace XFiles.Visualizers.Visualizers
                 float level = _smoothBands[bandIdx];
                 float height = 2f + level * r * 1.2f;
                 float x = startX + i * barW;
-                byte green = (byte)(80 + level * 175 + _smoothBeat * 40);
-                byte alpha = (byte)(160 + level * 80 + _smoothBeat * 15);
+                byte green = (byte)Math.Clamp(80 + level * 175 + _smoothBeat * 40, 0, 255);
+                byte alpha = (byte)Math.Clamp(160 + level * 80 + _smoothBeat * 15, 0, 255);
                 ds.FillRectangle(x, baseY - height * 0.5f, barW - 1, height,
                     Color.FromArgb(alpha, 20, green, 30));
                 ds.DrawRectangle(x, baseY - height * 0.5f, barW - 1, height,
@@ -244,8 +257,8 @@ namespace XFiles.Visualizers.Visualizers
                     float bf = bandT - b0;
                     float bandVal = _smoothBands[b0] * (1f - bf) + _smoothBands[b1] * bf;
 
-                    byte ca = (byte)(alpha * (0.5f + bandVal * 0.8f));
-                    byte cg = (byte)(150 + (int)(bandVal * 105));
+                    byte ca = (byte)Math.Clamp(alpha * (0.5f + bandVal * 0.8f), 0, 255);
+                    byte cg = (byte)Math.Clamp(150 + (int)(bandVal * 105), 0, 255);
                     ds.DrawLine(prevX, prevY, x, y,
                         Color.FromArgb(ca, 80, cg, 80), beatThick);
                 }
@@ -255,22 +268,11 @@ namespace XFiles.Visualizers.Visualizers
         }
 
         public void Resize(float width, float height) { _width = width; _height = height; }
-        public void Dispose() { _device = null; }
-
-        private static Color HslToRgb(float h, float s, float l)
+        public void Dispose()
         {
-            h -= MathF.Floor(h); float hue = h * 360f;
-            float c = (1f - MathF.Abs(2f * l - 1f)) * s;
-            float x = c * (1f - MathF.Abs((hue / 60f) % 2f - 1f));
-            float m = l - c / 2f;
-            float r, g, b;
-            if (hue < 60) { r = c; g = x; b = 0; }
-            else if (hue < 120) { r = x; g = c; b = 0; }
-            else if (hue < 180) { r = 0; g = c; b = x; }
-            else if (hue < 240) { r = 0; g = x; b = c; }
-            else if (hue < 300) { r = x; g = 0; b = c; }
-            else { r = c; g = 0; b = x; }
-            return Color.FromArgb(255, (byte)((r + m) * 255), (byte)((g + m) * 255), (byte)((b + m) * 255));
+            _bgBrush?.Dispose();
+            _bgBrush = null;
+            _device = null;
         }
 
         public void ConfigurePipeline(PostProcessPipeline pipeline)

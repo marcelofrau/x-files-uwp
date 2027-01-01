@@ -37,6 +37,16 @@ namespace XFiles.Visualizers
         ComancheTerrain,
         SynthwaveVuMeter,
         ClassicVUMeter,
-        NightCity
+        NightCity,
+        NeonHarbor,
+        BokehDusk,
+        FireflyBokeh,
+        LightTrails,
+        CrystalCave,
+        VoxelCanyon,
+        VoxelArchipelago,
+        LowPolyPeaks,
+        ThreeDOClassic,
+        RealTunnel
     }
 }

@@ -133,6 +133,7 @@
     <Compile Include="FileSystem\FilePreviewService.cs" />
     <Compile Include="FileSystem\FilePreviewLimits.cs" />
     <Compile Include="FileSystem\ArchiveBrowser.cs" />
+    <Compile Include="FileSystem\ArchivePathGuard.cs" />
     <Compile Include="FileSystem\ArchiveSubtreeStats.cs" />
     <Compile Include="FileSystem\DirectoryStatsCalculator.cs" />
     <Compile Include="FileSystem\PortalBrowser.cs" />
@@ -273,6 +274,8 @@
     <Compile Include="Services\DownloadHelpers.cs" />
     <Compile Include="Services\ProgressStream.cs" />
     <Compile Include="Services\DevicePortalService.cs" />
+    <Compile Include="Services\CompanionRelayCore.cs" />
+    <Compile Include="Services\CompanionRelayDiscovery.cs" />
     <Compile Include="Services\PortalModels.cs" />
     <Compile Include="Services\PortalCore.cs" />
     <Compile Include="Services\PortalCache.cs" />
@@ -307,6 +310,7 @@
     <Compile Include="Audio\IMemoryBufferAccess.cs" />
     <Compile Include="Audio\AudioLevelService.cs" />
     <Compile Include="Audio\BackgroundMusicService.cs" />
+    <Compile Include="Audio\UiSoundService.cs" />
     <Compile Include="Audio\RetroAudioPlayer.cs" />
     <Compile Include="Audio\FftHelper.cs" />
     <Compile Include="Controls\VuMeterBar.xaml.cs">
@@ -347,6 +351,16 @@
     <Compile Include="Visualizers\Visualizers\SynthwaveVuMeterVisualizer.cs" />
     <Compile Include="Visualizers\Visualizers\ClassicVUMeterVisualizer.cs" />
     <Compile Include="Visualizers\Visualizers\NightCityVisualizer.cs" />
+    <Compile Include="Visualizers\Visualizers\NeonHarborVisualizer.cs" />
+    <Compile Include="Visualizers\Visualizers\BokehDuskVisualizer.cs" />
+    <Compile Include="Visualizers\Visualizers\FireflyBokehVisualizer.cs" />
+    <Compile Include="Visualizers\Visualizers\LightTrailsVisualizer.cs" />
+    <Compile Include="Visualizers\Visualizers\CrystalCaveVisualizer.cs" />
+    <Compile Include="Visualizers\Visualizers\VoxelCanyonVisualizer.cs" />
+    <Compile Include="Visualizers\Visualizers\FloatingVoxelIslandVisualizer.cs" />
+    <Compile Include="Visualizers\Visualizers\LowPolyMountainsVisualizer.cs" />
+    <Compile Include="Visualizers\Visualizers\ThreeDOClassicVisualizer.cs" />
+    <Compile Include="Visualizers\Visualizers\RealTunnelVisualizer.cs" />
     <Compile Include="Visualizers\Visualizers\WaveformVisualizer.cs" />
     <Compile Include="Visualizers\Visualizers\WaveformTunnelVisualizer.cs" />
   </ItemGroup>

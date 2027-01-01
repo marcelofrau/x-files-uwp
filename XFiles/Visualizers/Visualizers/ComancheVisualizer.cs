@@ -3,6 +3,7 @@ using System.Numerics;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.Brushes;
 using Windows.Foundation;
+using Windows.Graphics.DirectX;
 using Windows.UI;
 
 namespace XFiles.Visualizers.Visualizers
@@ -20,12 +21,12 @@ namespace XFiles.Visualizers.Visualizers
         private static readonly Color ColorRock = Color.FromArgb(255, 145, 112, 78);
         private static readonly Color ColorSnow = Color.FromArgb(255, 230, 220, 205);
 
-        private const int ColumnCount = 168;
-        private const int MinColumnCount = 72;
-        private const int MaxStepsPerColumn = 60;
+        private const int BufW = 320;
+        private const int BufH = 180;
+        private const int MaxStepsPerColumn = 58;
         private const float NearZ = 1.2f;
         private const float MaxDistance = 260f;
-        private const float StepGrowth = 1.045f;
+        private const float StepGrowth = 1.048f;
         private const float BaseStep = 1.4f;
         private const float MaxHeightScale = 42f;
         private const float HoverOffset = 12f;
@@ -36,33 +37,30 @@ namespace XFiles.Visualizers.Visualizers
         private const float NoiseScale = 0.045f;
 
         private CanvasDevice _device;
+        private CanvasLinearGradientBrush _skyBrush;
+        private float _skyBrushHorizonY;
+        private CanvasBitmap _terrainBitmap;
+        private readonly byte[] _terrainBytes = new byte[BufW * BufH * 4];
         private float _width, _height, _time;
 
         private float _camX, _camZ, _camAngle, _camHeight;
         private float _smoothBass, _smoothBeat;
         private float[] _smoothBands;
 
-        private int _activeColumnCount = ColumnCount;
-        private float _smoothFrameSeconds = 1f / 60f;
         private CloudParticle[] _clouds;
-        private float _cloudTime;
         private const int CloudCount = 14;
 
         private struct CloudParticle
         {
             public float X, Y, W, H, Speed, BaseAlpha;
         }
-        private float _qualityCooldown;
-        private const float HighLoadThreshold = 0.020f;
-        private const float LowLoadThreshold = 0.014f;
-        private const float QualityCooldownSeconds = 0.5f;
 
         public void Initialize(CanvasDevice device) { _device = device; }
 
         public void Update(AudioData data, TimeSpan elapsed)
         {
             _time = data.Time;
-            float dt = (float)elapsed.TotalSeconds;
+            float dt = Math.Clamp((float)elapsed.TotalSeconds, 0.001f, 0.1f);
 
             _smoothBeat += (data.Beat - _smoothBeat) * 0.35f;
             int bassBands = Math.Min(6, data.BandLevels.Length);
@@ -87,32 +85,11 @@ namespace XFiles.Visualizers.Visualizers
             _camHeight += (desiredHeight - _camHeight) * followRate;
 
             UpdateClouds(dt);
-            UpdateAdaptiveQuality(elapsed);
-        }
-
-        private void UpdateAdaptiveQuality(TimeSpan elapsed)
-        {
-            float frameSeconds = (float)elapsed.TotalSeconds;
-            _smoothFrameSeconds += (frameSeconds - _smoothFrameSeconds) * 0.15f;
-
-            _qualityCooldown -= frameSeconds;
-            if (_qualityCooldown > 0f) return;
-
-            if (_smoothFrameSeconds > HighLoadThreshold && _activeColumnCount > MinColumnCount)
-            {
-                _activeColumnCount = Math.Max(MinColumnCount, _activeColumnCount - 16);
-                _qualityCooldown = QualityCooldownSeconds;
-            }
-            else if (_smoothFrameSeconds < LowLoadThreshold && _activeColumnCount < ColumnCount)
-            {
-                _activeColumnCount = Math.Min(ColumnCount, _activeColumnCount + 8);
-                _qualityCooldown = QualityCooldownSeconds;
-            }
         }
 
         public void Draw(CanvasDrawingSession ds)
         {
-            if (_device == null || _width == 0 || _height == 0) return;
+            if (_device == null || _width <= 0 || _height <= 0) return;
             ds.Clear(SkyTop);
             DrawSky(ds);
             DrawSunGlow(ds);
@@ -121,19 +98,30 @@ namespace XFiles.Visualizers.Visualizers
         }
 
         public void Resize(float width, float height) { _width = width; _height = height; }
-        public void Dispose() { _device = null; }
+        public void Dispose()
+        {
+            _skyBrush?.Dispose();
+            _skyBrush = null;
+            _terrainBitmap?.Dispose();
+            _terrainBitmap = null;
+            _device = null;
+        }
 
         private void DrawSky(CanvasDrawingSession ds)
         {
             float horizonY = _height * HorizonFraction;
-            var brush = new CanvasLinearGradientBrush(ds, SkyTop, SkyHorizon)
+            if (_skyBrush == null || Math.Abs(_skyBrushHorizonY - horizonY) > 0.5f)
             {
-                StartPoint = new Vector2(0, 0),
-                EndPoint = new Vector2(0, horizonY)
-            };
-            ds.FillRectangle(0, 0, _width, horizonY, brush);
+                _skyBrush?.Dispose();
+                _skyBrush = new CanvasLinearGradientBrush(_device, SkyTop, SkyHorizon)
+                {
+                    StartPoint = new Vector2(0, 0),
+                    EndPoint = new Vector2(0, horizonY)
+                };
+                _skyBrushHorizonY = horizonY;
+            }
+            ds.FillRectangle(0, 0, _width, horizonY, _skyBrush);
             ds.FillRectangle(0, horizonY, _width, _height - horizonY, SkyHorizon);
-            brush.Dispose();
         }
 
         private void DrawSunGlow(CanvasDrawingSession ds)
@@ -173,11 +161,8 @@ namespace XFiles.Visualizers.Visualizers
                 float alpha = Math.Min(cloud.BaseAlpha + bandBoost, 0.35f);
                 float w = cloud.W * beatPulse;
                 float h = cloud.H * beatPulse;
-                var brush = new CanvasSolidColorBrush(ds, Color.FromArgb(
-                    (byte)(alpha * 255f),
-                    220, 225, 235));
-                ds.FillRoundedRectangle(cloud.X - w * 0.5f, cloud.Y - h * 0.5f, w, h, h * 0.5f, h * 0.5f, brush);
-                brush.Dispose();
+                ds.FillRoundedRectangle(cloud.X - w * 0.5f, cloud.Y - h * 0.5f, w, h, h * 0.5f, h * 0.5f,
+                    Color.FromArgb((byte)(alpha * 255f), 220, 225, 235));
             }
         }
 
@@ -186,7 +171,6 @@ namespace XFiles.Visualizers.Visualizers
             if (_clouds == null && _width > 0 && _height > 0)
                 InitClouds();
             if (_clouds == null) return;
-            _cloudTime += dt;
             float wind = 1f + _smoothBass * 0.5f + _smoothBeat * 0.3f;
             for (int i = 0; i < _clouds.Length; i++)
             {
@@ -196,65 +180,82 @@ namespace XFiles.Visualizers.Visualizers
             }
         }
 
-        private void DrawTerrain(CanvasDrawingSession ds)
+        private unsafe void DrawTerrain(CanvasDrawingSession ds)
         {
-            float horizonY = _height * HorizonFraction;
-            float colWidth = _width / _activeColumnCount;
-            float fovRad = FovDeg * MathF.PI / 180f;
-            float scaleY = _height * 1.42f;
-            float clipTop = 0f;
-
-            for (int c = 0; c < _activeColumnCount; c++)
+            if (_terrainBitmap == null)
             {
-                float t = (c + 0.5f) / _activeColumnCount - 0.5f;
-                float rayAngle = _camAngle + t * fovRad;
-                float cosA = MathF.Cos(rayAngle), sinA = MathF.Sin(rayAngle);
+                _terrainBitmap = CanvasBitmap.CreateFromBytes(
+                    _device, _terrainBytes, BufW, BufH, DirectXPixelFormat.B8G8R8A8UIntNormalized,
+                    ds.Dpi > 0f ? ds.Dpi : 96f);
+            }
 
-                float bandEnergy = 0f;
-                if (_smoothBands != null && _smoothBands.Length > 0)
+            float horizonY = BufH * HorizonFraction;
+            float fovRad = FovDeg * MathF.PI / 180f;
+            float scaleY = BufH * 1.42f;
+
+            fixed (byte* pBytes = _terrainBytes)
+            {
+                uint* pDst = (uint*)pBytes;
+                int total = BufW * BufH;
+                for (int i = 0; i < total; i++) pDst[i] = 0u; // transparent sky so DrawSky + Sun show cleanly
+
+                for (int c = 0; c < BufW; c++)
                 {
-                    int bandIdx = (int)((float)c / _activeColumnCount * _smoothBands.Length);
-                    bandEnergy = _smoothBands[Math.Min(bandIdx, _smoothBands.Length - 1)];
-                }
+                    float t = (c + 0.5f) / BufW - 0.5f;
+                    float rayAngle = _camAngle + t * fovRad;
+                    float cosA = MathF.Cos(rayAngle), sinA = MathF.Sin(rayAngle);
 
-                float currentTop = _height;
-                float distance = NearZ;
-                float step = BaseStep;
-                float x0 = c * colWidth;
-
-                for (int s = 0; s < MaxStepsPerColumn && distance < MaxDistance; s++)
-                {
-                    float sx = _camX + cosA * distance;
-                    float sz = _camZ + sinA * distance;
-                    float h = FractalHeight(sx, sz);
-
-                    if (distance < NearBoostRadius)
-                        h += bandEnergy * SpikeScale * (1f - distance / NearBoostRadius);
-
-                    float heightFade = Math.Clamp((distance - NearZ) / 45f, 0f, 1f);
-                    heightFade = heightFade * heightFade * (3f - 2f * heightFade);
-                    h *= heightFade;
-
-                    float screenY = horizonY + (_camHeight - h) / distance * scaleY;
-                    if (screenY < clipTop) screenY = clipTop;
-
-                    if (screenY < currentTop)
+                    float bandEnergy = 0f;
+                    if (_smoothBands != null && _smoothBands.Length > 0)
                     {
-                        float fogT = Math.Clamp(distance / MaxDistance, 0f, 1f);
-                        fogT *= fogT;
-                        Color terrainCol = GetTerrainColor(h);
-                        Color finalCol = LerpColor(terrainCol, SkyHorizon, fogT);
-
-                        ds.FillRectangle(x0, screenY, colWidth + 0.6f, currentTop - screenY, finalCol);
-                        currentTop = screenY;
-
-                        if (currentTop <= clipTop) break;
+                        int bandIdx = (int)((float)c / BufW * _smoothBands.Length);
+                        bandEnergy = _smoothBands[Math.Min(bandIdx, _smoothBands.Length - 1)];
                     }
 
-                    distance += step;
-                    step *= StepGrowth;
+                    int currentTop = BufH;
+                    float distance = NearZ;
+                    float step = BaseStep;
+
+                    for (int s = 0; s < MaxStepsPerColumn && distance < MaxDistance; s++)
+                    {
+                        float sx = _camX + cosA * distance;
+                        float sz = _camZ + sinA * distance;
+                        float h = FractalHeight(sx, sz);
+
+                        if (distance < NearBoostRadius)
+                            h += bandEnergy * SpikeScale * (1f - distance / NearBoostRadius);
+
+                        float heightFade = Math.Clamp((distance - NearZ) / 45f, 0f, 1f);
+                        heightFade = heightFade * heightFade * (3f - 2f * heightFade);
+                        h *= heightFade;
+
+                        int screenY = (int)(horizonY + (_camHeight - h) / distance * scaleY);
+                        if (screenY < 0) screenY = 0;
+
+                        if (screenY < currentTop)
+                        {
+                            float fogT = Math.Clamp(distance / MaxDistance, 0f, 1f);
+                            fogT *= fogT;
+                            Color terrainCol = GetTerrainColor(h);
+                            Color finalCol = LerpColor(terrainCol, SkyHorizon, fogT);
+                            uint px = 0xFF000000u | ((uint)finalCol.R << 16) | ((uint)finalCol.G << 8) | finalCol.B;
+
+                            for (int y = screenY; y < currentTop; y++)
+                                pDst[y * BufW + c] = px;
+
+                            currentTop = screenY;
+                            if (currentTop <= 0) break;
+                        }
+
+                        distance += step;
+                        step *= StepGrowth;
+                    }
                 }
             }
+
+            _terrainBitmap.SetPixelBytes(_terrainBytes);
+            ds.DrawImage(_terrainBitmap, new Rect(0, 0, _width, _height), _terrainBitmap.Bounds,
+                1f, CanvasImageInterpolation.Linear);
         }
 
         private static Color GetTerrainColor(float h)
@@ -325,8 +326,8 @@ namespace XFiles.Visualizers.Visualizers
 
         public void ConfigurePipeline(PostProcessPipeline pipeline)
         {
-            pipeline.FeedbackOpacity = 0.08f;
-            pipeline.FeedbackZoom = 1.0004f;
+            pipeline.FeedbackOpacity = 0f;
+            pipeline.FeedbackZoom = 1f;
             pipeline.BloomAmount = 0.14f;
             pipeline.BloomBlur = 4.5f;
             pipeline.BloomThreshold = 0.55f;

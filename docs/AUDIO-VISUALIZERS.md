@@ -7,7 +7,7 @@ title: Audio Visualizers — Win2D-Based
 ## Overview
 
 Fullscreen audio visualizer modes for the music player, rendered via Win2D (`Win2D.uwp`
-1.26.0). **Shipped: 31 Win2D visualizers** registered in `VisualizerRegistry`, plus the
+1.26.0). **Shipped: 36 Win2D visualizers** registered in `VisualizerRegistry`, plus the
 `Default` mode (album art + VU meter + metadata). View button (short) cycles modes;
 View long-press opens the visualizer picker.
 
@@ -241,7 +241,7 @@ runs the chain in a single GPU pass.
 
 ---
 
-## The 31 Visualizers
+## The 36 Visualizers
 
 | # | Mode (`AudioFullscreenMode`) | Visualizer class | Concept |
 |---|---|---|---|
@@ -276,6 +276,11 @@ runs the chain in a single GPU pass.
 | 29 | `SynthwaveVuMeter` | `SynthwaveVuMeterVisualizer` | synthwave sun + VU grid |
 | 30 | `ClassicVUMeter` | `ClassicVUMeterVisualizer` | nostalgic green/yellow/red LED VU + peak bars |
 | 31 | `NightCity` | `NightCityVisualizer` | After Dark "Starry Night" style: dark hills + dense town silhouette, rippling river reflection, puffy clouds, moon, twinkling stars, music-reactive random window lights |
+| 32 | `NeonHarbor` | `NeonHarborVisualizer` | 7-layer pixel-art color-cycling harbor parallax: clouds, far skyline, mid towers + neon signs + hologram megatower, suspension bridge, harbor boats, near towers, elevated avenue with traffic, hovercars, wavy reflections & slanted rain |
+| 33 | `BokehDusk` | `BokehDuskVisualizer` | Twilight dusk sky, sinking sun glow, defocused layered hills, and ~470 additive optical bokeh discs across 3 depth tiers with chromatic fringe and lens-rim rings |
+| 34 | `FireflyBokeh` | `FireflyBokehVisualizer` | Dusk meadow with emerald-violet aurora curtain, stars, blurred treeline, wandering fireflies with persistence trails, swaying out-of-focus foreground grass, and near-lens bokeh |
+| 35 | `LightTrails` | `LightTrailsVisualizer` | 4 twisting 3D silk ribbons of light with fine threads, edge-on specular glints, travelling pulses, long-exposure persistence trails, and drifting bokeh dust motes |
+| 36 | `CrystalCave` | `CrystalCaveVisualizer` | HD indexed color-cycling underground grotto: stratified rock, stalactites, dual-family glowing crystal clusters, volumetric light shafts, mirrored lake, drips, ripples & floating motes across 3 moods |
 
 ### Signature visualizers
 
