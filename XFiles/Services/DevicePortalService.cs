@@ -29,6 +29,9 @@ namespace XFiles.Services
         private const int HttpsPort = 11443;
         private const int HttpPort = 80;
         private const string KnownFoldersPath = "/api/filesystem/apps/knownfolders";
+        private const int DirectHttpsTimeoutMs = 1300;
+        private const int DirectHttpTimeoutMs = 700;
+        private const int RelayDiscoveryTimeoutMs = 1300;
 
         private static readonly object Sync = new object();
         private static bool _probeRan;
@@ -36,6 +39,10 @@ namespace XFiles.Services
         private static bool _probeRerun;
         private static string _baseUrl;
         private static string _probeStatus = "not run";
+        private static PortalTransportMode _transportMode = PortalTransportMode.None;
+        private static CompanionRelayInfo _activeRelay;
+        private static bool _relayWithoutFilesystem;
+        private static string _relayWithoutFilesystemHost;
 
         private static string _runtimeUser;
         private static string _runtimePass;
@@ -61,6 +68,17 @@ namespace XFiles.Services
         public static string ProbeStatus => _probeStatus;
 
         public static bool IsPortalConnected => !string.IsNullOrEmpty(_baseUrl);
+
+        public static PortalTransportMode TransportMode => _transportMode;
+
+        public static bool IsUsingRelay => _transportMode == PortalTransportMode.CompanionRelay;
+
+        public static CompanionRelayInfo ActiveRelay => _activeRelay;
+
+        public static bool RelayDetectedWithoutFilesystem => _relayWithoutFilesystem;
+
+        public static string RelayHostLabel =>
+            _activeRelay?.DisplayLabel ?? _relayWithoutFilesystemHost ?? "";
 
         private static string CurrentUser => _runtimeUser;
         private static string CurrentPassword => _runtimePass;
@@ -102,14 +120,37 @@ namespace XFiles.Services
             {
                 _runtimeUser = string.Empty;
                 _runtimePass = string.Empty;
-                _baseUrl = null;
                 _csrfToken = null;
-                _probeRan = false;
                 _accessDeniedRaised = false;
-                _probeStatus = null;
+                if (_transportMode != PortalTransportMode.CompanionRelay)
+                {
+                    _baseUrl = null;
+                    _transportMode = PortalTransportMode.None;
+                    _probeRan = false;
+                    _probeStatus = "not run";
+                    ResetPortalClient();
+                }
+            }
+            Log.Info("DevicePortal.ClearPortalCredentials: runtime credentials cleared (transport={Mode})", _transportMode);
+        }
+
+        /// <summary>
+        /// Clears an active Companion Relay connection (for example after the Companion app
+        /// closes on the PC/Android) so the next User Folders open triggers fresh discovery.
+        /// </summary>
+        public static void InvalidateRelayConnection(string reason)
+        {
+            lock (Sync)
+            {
+                if (_transportMode != PortalTransportMode.CompanionRelay) return;
+                _baseUrl = null;
+                _transportMode = PortalTransportMode.None;
+                _activeRelay = null;
+                _probeRan = false;
+                _probeStatus = string.IsNullOrEmpty(reason) ? "relay disconnected" : reason;
                 ResetPortalClient();
             }
-            Log.Info("DevicePortal.ClearPortalCredentials: runtime credentials and probe state cleared");
+            Log.Warn("DevicePortal.Relay: connection invalidated ({Reason})", reason ?? "unknown");
         }
 
         /// <summary>
@@ -145,37 +186,104 @@ namespace XFiles.Services
         {
             try
             {
-                if (!HasCredentials)
+                lock (Sync)
                 {
-                    _probeStatus = "no credentials";
-                    Log.Warn("DevicePortal.Probe: no credentials — set portal user/password (About → Portal)");
-                    return;
+                    _baseUrl = null;
+                    _transportMode = PortalTransportMode.None;
+                    _activeRelay = null;
+                    _relayWithoutFilesystem = false;
+                    _relayWithoutFilesystemHost = null;
+                    _csrfToken = null;
+                    ResetPortalClient();
                 }
 
-                // Direct loopback target: Windows Device Portal listens on 127.0.0.1
-                // on the local console, and the dev-mode loopback exemption covers it.
-                var hosts = GetCandidateHosts();
-                Log.Info("DevicePortal.Probe: candidates = {Hosts}", string.Join(", ", hosts));
+                // Run direct loopback probe (if credentials exist) and LAN XB Homebrew Vault
+                // Companion Relay discovery in parallel. Direct loopback wins if reachable
+                // (lowest latency); otherwise Companion Relay provides zero-SSH, zero-loopback-exempt
+                // access even when no Device Portal credentials are saved in X-Files.
+                using (var relayCts = new CancellationTokenSource())
+                {
+                    var relayTask = DiscoverAndVerifyRelayAsync(relayCts.Token);
+                    string directBaseUrl = null;
 
-                foreach (var host in hosts)
-                {
-                    await TestHttpGetAsync(host, HttpsPort, useTls: true);
-                    await TestHttpGetAsync(host, HttpPort, useTls: false);
-                    if (_baseUrl != null) break;
-                }
+                    if (HasCredentials)
+                    {
+                        var hosts = GetCandidateHosts();
+                        Log.Info("DevicePortal.Probe: probing direct loopback ({Hosts}) + XBVault Companion Relay (UDP :{Port})",
+                            string.Join(", ", hosts), CompanionRelayCore.DefaultDiscoveryUdpPort);
 
-                if (_baseUrl != null)
-                {
-                    _probeStatus = "OK " + _baseUrl;
-                    Log.Info("DevicePortal.Probe: WORKING base URL: {BaseUrl}", _baseUrl);
-                    await DeepProbeAsync(_baseUrl);
-                }
-                else
-                {
-                    _probeStatus = "portal unreachable";
-                    Log.Warn("DevicePortal.Probe: no path works — see per-test results above");
-                    Log.Warn("DevicePortal.Probe: if on Xbox dev mode, re-apply loopback exemption via SSH: " +
-                        "checknetisolation loopbackexempt -a -n=XFiles.Xbox_jgz7qwhvc5jpc, then press Y in About");
+                        foreach (var host in hosts)
+                        {
+                            directBaseUrl = await TestHttpGetAsync(host, HttpsPort, useTls: true, DirectHttpsTimeoutMs);
+                            if (directBaseUrl != null) break;
+
+                            // Skip HTTP :80 fallback wait if Companion Relay already verified cleanly.
+                            if (relayTask.IsCompleted && relayTask.Status == TaskStatus.RanToCompletion &&
+                                relayTask.Result != null && relayTask.Result.Success)
+                                break;
+
+                            directBaseUrl = await TestHttpGetAsync(host, HttpPort, useTls: false, DirectHttpTimeoutMs);
+                            if (directBaseUrl != null) break;
+                        }
+                    }
+                    else
+                    {
+                        Log.Info("DevicePortal.Probe: no direct portal credentials — scanning LAN for XBVault Companion Relay (UDP :{Port})",
+                            CompanionRelayCore.DefaultDiscoveryUdpPort);
+                    }
+
+                    if (directBaseUrl != null)
+                    {
+                        relayCts.Cancel();
+                        lock (Sync)
+                        {
+                            _baseUrl = directBaseUrl;
+                            _transportMode = PortalTransportMode.DirectLoopback;
+                            _activeRelay = null;
+                            ResetPortalClient();
+                        }
+                        _probeStatus = "Direct: " + directBaseUrl;
+                        Log.Info("DevicePortal.Probe: WORKING direct base URL: {BaseUrl}", directBaseUrl);
+                        await DeepProbeAsync(directBaseUrl);
+                        return;
+                    }
+
+                    var relayResult = await relayTask;
+                    if (relayResult != null && relayResult.Success)
+                    {
+                        string relayBaseUrl = CompanionRelayCore.BuildWdpRelayBaseUrl(relayResult.Info.RelayUrl);
+                        lock (Sync)
+                        {
+                            _baseUrl = relayBaseUrl;
+                            _transportMode = PortalTransportMode.CompanionRelay;
+                            _activeRelay = relayResult.Info;
+                            ResetPortalClient();
+                        }
+                        _probeStatus = CompanionRelayCore.FormatRelayStatus(relayResult.Info);
+                        Log.Info("DevicePortal.Probe: WORKING Companion Relay ({Status}) => {BaseUrl}",
+                            _probeStatus, relayBaseUrl);
+                        return;
+                    }
+
+                    if (relayResult != null && relayResult.Forbidden)
+                    {
+                        _relayWithoutFilesystem = true;
+                        _relayWithoutFilesystemHost = relayResult.Info?.DisplayLabel ?? "XB Homebrew Vault";
+                        _probeStatus = "XBVault found (" + _relayWithoutFilesystemHost + "), but filesystem relay was denied (HTTP 403)";
+                        Log.Warn("DevicePortal.Probe: {Status}", _probeStatus);
+                        return;
+                    }
+
+                    if (!HasCredentials)
+                    {
+                        _probeStatus = "no XBVault relay found; portal credentials not set";
+                        Log.Warn("DevicePortal.Probe: no XBVault Companion Relay found on LAN and no direct portal credentials configured");
+                    }
+                    else
+                    {
+                        _probeStatus = "portal unreachable (no loopback or XBVault relay)";
+                        Log.Warn("DevicePortal.Probe: neither direct loopback nor XBVault Companion Relay reachable");
+                    }
                 }
             }
             catch (Exception ex)
@@ -202,11 +310,130 @@ namespace XFiles.Services
             }
         }
 
+        private sealed class RelayProbeResult
+        {
+            public bool Success;
+            public bool Forbidden;
+            public CompanionRelayInfo Info;
+        }
+
+        private static string GetAppVersionString()
+        {
+            try
+            {
+                var v = Windows.ApplicationModel.Package.Current.Id.Version;
+                return $"{v.Major}.{v.Minor}.{v.Build}.{v.Revision}";
+            }
+            catch
+            {
+                return "2.0.0";
+            }
+        }
+
+        private static async Task<RelayProbeResult> DiscoverAndVerifyRelayAsync(CancellationToken ct)
+        {
+            try
+            {
+                var offer = await CompanionRelayDiscovery.DiscoverAsync(
+                    GetAppVersionString(), RelayDiscoveryTimeoutMs, ct);
+                if (offer == null || ct.IsCancellationRequested)
+                    return null;
+
+                var filter = new HttpBaseProtocolFilter();
+                filter.CacheControl.ReadBehavior = HttpCacheReadBehavior.MostRecent;
+                filter.IgnorableServerCertificateErrors.Add(ChainValidationResult.Untrusted);
+                filter.IgnorableServerCertificateErrors.Add(ChainValidationResult.InvalidName);
+                filter.IgnorableServerCertificateErrors.Add(ChainValidationResult.Expired);
+                filter.IgnorableServerCertificateErrors.Add(ChainValidationResult.RevocationFailure);
+
+                using (filter)
+                using (var client = new HttpClient(filter))
+                {
+                    client.DefaultRequestHeaders.TryAppendWithoutValidation(CompanionRelayCore.RelayTokenHeader, offer.Token);
+
+                    // 1. Verify /relay/ping (confirms token + Companion connected to Xbox Device Portal)
+                    var pingUrl = offer.RelayUrl + CompanionRelayCore.PingPath;
+                    using (var pingTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+                    using (var linked = CancellationTokenSource.CreateLinkedTokenSource(pingTimeout.Token, ct))
+                    using (var pingResp = await client.GetAsync(new Uri(pingUrl)).AsTask(linked.Token))
+                    {
+                        var pingBody = await pingResp.Content.ReadAsStringAsync();
+                        if (!pingResp.IsSuccessStatusCode)
+                        {
+                            Log.Warn("DevicePortal.Relay: ping {Url} => HTTP {Status}", pingUrl, (int)pingResp.StatusCode);
+                            return null;
+                        }
+                        if (!CompanionRelayCore.TryParsePingResponse(pingBody, offer))
+                        {
+                            Log.Warn("DevicePortal.Relay: ping rejected (Companion not connected to Xbox): {Body}", Truncate(pingBody, 240));
+                            return null;
+                        }
+                    }
+
+                    // 2. Verify filesystem endpoint (/relay/wdp/api/filesystem/apps/knownfolders)
+                    var kfUrl = CompanionRelayCore.BuildWdpRelayBaseUrl(offer.RelayUrl) + KnownFoldersPath;
+                    var sw = Stopwatch.StartNew();
+                    using (var kfTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(4)))
+                    using (var linked = CancellationTokenSource.CreateLinkedTokenSource(kfTimeout.Token, ct))
+                    using (var kfResp = await client.GetAsync(new Uri(kfUrl)).AsTask(linked.Token))
+                    {
+                        sw.Stop();
+                        if (kfResp.IsSuccessStatusCode)
+                        {
+                            var body = await kfResp.Content.ReadAsStringAsync();
+                            Log.Info("DevicePortal.Relay: {Url} => HTTP {Status} in {Ms}ms — KnownFolders: {Body}",
+                                kfUrl, (int)kfResp.StatusCode, sw.ElapsedMilliseconds, Truncate(body, 200));
+                            return new RelayProbeResult { Success = true, Info = offer };
+                        }
+                        if (kfResp.StatusCode == HttpStatusCode.Forbidden)
+                        {
+                            Log.Warn("DevicePortal.Relay: {Url} => HTTP 403 (Companion Relay blocked filesystem route)", kfUrl);
+                            return new RelayProbeResult { Forbidden = true, Info = offer };
+                        }
+                        Log.Warn("DevicePortal.Relay: {Url} => HTTP {Status} in {Ms}ms",
+                            kfUrl, (int)kfResp.StatusCode, sw.ElapsedMilliseconds);
+                        return null;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("DevicePortal.Relay: discovery/verification failed: {Message}", ex.Message);
+                return null;
+            }
+        }
+
+        private static async Task<bool> TryRefreshRelaySessionAsync(CancellationToken ct = default)
+        {
+            Log.Info("DevicePortal.Relay: attempting transparent session refresh via UDP discovery");
+            var refreshed = await DiscoverAndVerifyRelayAsync(ct);
+            if (refreshed != null && refreshed.Success)
+            {
+                string relayBaseUrl = CompanionRelayCore.BuildWdpRelayBaseUrl(refreshed.Info.RelayUrl);
+                lock (Sync)
+                {
+                    _baseUrl = relayBaseUrl;
+                    _transportMode = PortalTransportMode.CompanionRelay;
+                    _activeRelay = refreshed.Info;
+                    ResetPortalClient();
+                }
+                _probeStatus = CompanionRelayCore.FormatRelayStatus(refreshed.Info);
+                Log.Info("DevicePortal.Relay: session refreshed ({Status})", _probeStatus);
+                return true;
+            }
+            InvalidateRelayConnection("XBVault Companion Relay disconnected");
+            return false;
+        }
+
         /// <summary>
         /// HTTP GET against the portal, both HTTPS (with cert-ignore filter) and
-        /// plain HTTP variants. Sets _baseUrl on the first success.
+        /// plain HTTP variants. Returns the working base URL on success, null otherwise.
         /// </summary>
-        private static async Task TestHttpGetAsync(string host, int port, bool useTls)
+        private static async Task<string> TestHttpGetAsync(string host, int port, bool useTls, int timeoutMs)
         {
             var scheme = useTls ? "https" : "http";
             var uriHost = useTls && host == "::1" ? "[::1]" : host;
@@ -236,7 +463,7 @@ namespace XFiles.Services
             var sw = Stopwatch.StartNew();
             try
             {
-                using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+                using (var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(timeoutMs)))
                 using (var resp = await client.GetAsync(new Uri(url)).AsTask(cts.Token))
                 {
                     sw.Stop();
@@ -244,10 +471,10 @@ namespace XFiles.Services
                     {
                         var body = await resp.Content.ReadAsStringAsync();
                         string hostForUrl = host.Contains(":") ? $"[{host}]" : host;
-                        _baseUrl = $"{scheme}://{hostForUrl}:{port}";
+                        string working = $"{scheme}://{hostForUrl}:{port}";
                         Log.Info("DevicePortal.Probe: {Url} => HTTP {Status} in {Elapsed}ms — CONNECTED. KnownFolders: {Body}",
                             url, (int)resp.StatusCode, sw.ElapsedMilliseconds, body.Trim());
-                        return;
+                        return working;
                     }
                     Log.Warn("DevicePortal.Probe: {Url} => HTTP {Status} in {Elapsed}ms",
                         url, (int)resp.StatusCode, sw.ElapsedMilliseconds);
@@ -268,6 +495,7 @@ namespace XFiles.Services
                 client.Dispose();
                 filter?.Dispose();
             }
+            return null;
         }
 
         /// <summary>
@@ -484,48 +712,85 @@ namespace XFiles.Services
             if (_client != null) return;
 
             _filter = new HttpBaseProtocolFilter();
+            _filter.CacheControl.ReadBehavior = HttpCacheReadBehavior.MostRecent;
             _filter.IgnorableServerCertificateErrors.Add(ChainValidationResult.Untrusted);
             _filter.IgnorableServerCertificateErrors.Add(ChainValidationResult.InvalidName);
             _filter.IgnorableServerCertificateErrors.Add(ChainValidationResult.Expired);
             _filter.IgnorableServerCertificateErrors.Add(ChainValidationResult.RevocationFailure);
 
             _client = new HttpClient(_filter);
-            var auth = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{CurrentUser}:{CurrentPassword}"));
-            _client.DefaultRequestHeaders.Authorization = new HttpCredentialsHeaderValue("Basic", auth);
-            Log.Dbg("DevicePortal.Client: portal client ready (base={BaseUrl})", _baseUrl);
+            if (_transportMode == PortalTransportMode.CompanionRelay && _activeRelay != null)
+            {
+                _client.DefaultRequestHeaders.TryAppendWithoutValidation(
+                    CompanionRelayCore.RelayTokenHeader, _activeRelay.Token);
+                Log.Dbg("DevicePortal.Client: relay client ready (base={BaseUrl}, host={Host})",
+                    _baseUrl, _activeRelay.DisplayLabel);
+            }
+            else
+            {
+                var auth = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{CurrentUser}:{CurrentPassword}"));
+                _client.DefaultRequestHeaders.Authorization = new HttpCredentialsHeaderValue("Basic", auth);
+                Log.Dbg("DevicePortal.Client: direct portal client ready (base={BaseUrl})", _baseUrl);
+            }
         }
 
-        private static async Task<Windows.Web.Http.HttpResponseMessage> GetPortalAsync(string pathAndQuery, int timeoutSeconds = 30, CancellationToken ct = default)
+        private static async Task<Windows.Web.Http.HttpResponseMessage> GetPortalAsync(
+            string pathAndQuery, int timeoutSeconds = 30, CancellationToken ct = default,
+            HttpCompletionOption completionOption = HttpCompletionOption.ResponseContentRead)
         {
+            if (string.IsNullOrEmpty(BaseUrl))
+                throw new PortalRequestException(503, "Device Portal is not connected");
             EnsurePortalClient();
             var url = BaseUrl + pathAndQuery;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
             using (var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct))
             {
-                var resp = await _client.GetAsync(new Uri(url)).AsTask(linked.Token);
-                sw.Stop();
-                ulong? len = resp.Content?.Headers?.ContentLength;
-                Log.Info("DevicePortal.Http: GET {Url} => HTTP {Status} in {Elapsed}ms ({Len} bytes)",
-                    url, (int)resp.StatusCode, sw.ElapsedMilliseconds, len ?? 0);
-                return resp;
+                try
+                {
+                    var resp = await _client.GetAsync(new Uri(url), completionOption).AsTask(linked.Token);
+                    sw.Stop();
+                    ulong? len = resp.Content?.Headers?.ContentLength;
+                    Log.Info("DevicePortal.Http: GET {Url} => HTTP {Status} in {Elapsed}ms ({Len} bytes)",
+                        url, (int)resp.StatusCode, sw.ElapsedMilliseconds, len ?? 0);
+                    return resp;
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException) && IsUsingRelay)
+                {
+                    Log.Warn("DevicePortal.Relay: GET {Url} transport error: {Msg}", url, ex.Message);
+                    InvalidateRelayConnection("XBVault Companion Relay unreachable");
+                    throw;
+                }
             }
         }
 
         private static async Task<string> GetPortalStringAsync(string pathAndQuery)
         {
-            using (var resp = await GetPortalAsync(pathAndQuery))
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                if (resp.StatusCode == HttpStatusCode.Unauthorized)
-                    HandleAccessDenied();
-                var body = await resp.Content.ReadAsStringAsync();
-                Log.Info("DevicePortal.Payload: {Query} => {Bytes} bytes body", pathAndQuery, body.Length);
-                Log.Verb("DevicePortal.Payload: {Query} => {Body}", pathAndQuery, Truncate(body, 4000));
-                if (!resp.IsSuccessStatusCode)
-                    throw new PortalRequestException((int)resp.StatusCode,
-                        "GET " + pathAndQuery + " => HTTP " + (int)resp.StatusCode + " " + Truncate(body, 300));
-                return body;
+                using (var resp = await GetPortalAsync(pathAndQuery))
+                {
+                    if (resp.StatusCode == HttpStatusCode.Unauthorized)
+                    {
+                        if (IsUsingRelay)
+                        {
+                            if (attempt == 0 && await TryRefreshRelaySessionAsync())
+                                continue;
+                            throw new PortalRequestException(401,
+                                "Companion Relay token rejected — reconnect XB Homebrew Vault");
+                        }
+                        HandleAccessDenied();
+                    }
+                    var body = await resp.Content.ReadAsStringAsync();
+                    Log.Info("DevicePortal.Payload: {Query} => {Bytes} bytes body", pathAndQuery, body.Length);
+                    Log.Verb("DevicePortal.Payload: {Query} => {Body}", pathAndQuery, Truncate(body, 4000));
+                    if (!resp.IsSuccessStatusCode)
+                        throw new PortalRequestException((int)resp.StatusCode,
+                            "GET " + pathAndQuery + " => HTTP " + (int)resp.StatusCode + " " + Truncate(body, 300));
+                    return body;
+                }
             }
+            throw new PortalRequestException(401, "GET " + pathAndQuery + " => HTTP 401 after relay refresh");
         }
 
         private static void HandleAccessDenied()
@@ -595,39 +860,63 @@ namespace XFiles.Services
         private static async Task SendWriteWithCsrfAsync(HttpMethod method, string pathAndQuery,
             Func<IHttpContent> contentFactory, int timeoutSeconds = 60, CancellationToken ct = default)
         {
-            EnsurePortalClient();
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
-                await EnsureCsrfAsync();
+                if (string.IsNullOrEmpty(BaseUrl))
+                    throw new PortalRequestException(503, "Device Portal is not connected");
+                bool viaRelay = IsUsingRelay;
+                EnsurePortalClient();
+
+                if (!viaRelay)
+                    await EnsureCsrfAsync();
+
                 var req = new HttpRequestMessage(method, new Uri(BaseUrl + pathAndQuery));
                 var content = contentFactory?.Invoke();
                 if (content != null) req.Content = content;
-                if (!string.IsNullOrEmpty(_csrfToken))
+                if (!viaRelay && !string.IsNullOrEmpty(_csrfToken))
                     req.Headers.Append("X-CSRF-Token", _csrfToken);
 
-                using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
-                using (var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct))
-                using (var resp = await _client.SendRequestAsync(req).AsTask(linked.Token))
+                try
                 {
-                    if (resp.StatusCode == HttpStatusCode.Forbidden)
+                    using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)))
+                    using (var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct))
+                    using (var resp = await _client.SendRequestAsync(req).AsTask(linked.Token))
                     {
-                        Log.Warn("DevicePortal.Write: HTTP 403 — re-fetching CSRF, retrying once");
-                        _csrfToken = null;
-                        continue;
+                        if (!viaRelay && resp.StatusCode == HttpStatusCode.Forbidden)
+                        {
+                            Log.Warn("DevicePortal.Write: HTTP 403 — re-fetching CSRF, retrying once");
+                            _csrfToken = null;
+                            continue;
+                        }
+                        if (resp.StatusCode == HttpStatusCode.Unauthorized)
+                        {
+                            if (viaRelay)
+                            {
+                                if (attempt == 0 && await TryRefreshRelaySessionAsync(ct))
+                                    continue;
+                                throw new PortalRequestException(401,
+                                    "Companion Relay token rejected — reconnect XB Homebrew Vault");
+                            }
+                            HandleAccessDenied();
+                        }
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            var errBody = await resp.Content.ReadAsStringAsync();
+                            throw new PortalRequestException((int)resp.StatusCode,
+                                pathAndQuery + " => HTTP " + (int)resp.StatusCode + " " + Truncate(errBody, 300));
+                        }
+                        return;
                     }
-                    if (resp.StatusCode == HttpStatusCode.Unauthorized)
-                        HandleAccessDenied();
-                    if (!resp.IsSuccessStatusCode)
-                    {
-                        var errBody = await resp.Content.ReadAsStringAsync();
-                        throw new PortalRequestException((int)resp.StatusCode,
-                            pathAndQuery + " => HTTP " + (int)resp.StatusCode + " " + Truncate(errBody, 300));
-                    }
-                    return;
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException) && !(ex is PortalRequestException) && viaRelay)
+                {
+                    Log.Warn("DevicePortal.Relay: {Method} {Path} transport error: {Msg}", method.Method, pathAndQuery, ex.Message);
+                    InvalidateRelayConnection("XBVault Companion Relay unreachable");
+                    throw;
                 }
             }
-            throw new PortalRequestException(403, pathAndQuery + " => HTTP 403 after CSRF retry");
+            throw new PortalRequestException(403, pathAndQuery + " => HTTP 403 after retry");
         }
 
         /// <summary>
@@ -777,10 +1066,25 @@ namespace XFiles.Services
         public static async Task DownloadPortalFileAsync(PortalFileEntry entry, Stream dest, IProgress<double> progress, CancellationToken ct = default)
         {
             var query = PortalCore.BuildDownloadFileQuery(entry.KnownFolder, entry.PackageFullName, entry.PortalPath, entry.Name);
-            using (var resp = await GetPortalAsync(query, 120, ct))
+            Windows.Web.Http.HttpResponseMessage resp = await GetPortalAsync(query, 120, ct, HttpCompletionOption.ResponseHeadersRead);
+            if (resp.StatusCode == HttpStatusCode.Unauthorized && IsUsingRelay)
+            {
+                resp.Dispose();
+                if (await TryRefreshRelaySessionAsync(ct))
+                    resp = await GetPortalAsync(query, 120, ct, HttpCompletionOption.ResponseHeadersRead);
+                else
+                    throw new PortalRequestException(401, "Companion Relay token rejected — reconnect XB Homebrew Vault");
+            }
+
+            using (resp)
             {
                 if (resp.StatusCode == HttpStatusCode.Unauthorized)
                 {
+                    if (IsUsingRelay)
+                    {
+                        InvalidateRelayConnection("Companion Relay token rejected");
+                        throw new PortalRequestException(401, "Companion Relay token rejected — reconnect XB Homebrew Vault");
+                    }
                     HandleAccessDenied();
                     throw new PortalRequestException(401, "portal download: credentials rejected");
                 }

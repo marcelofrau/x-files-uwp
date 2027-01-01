@@ -11,145 +11,104 @@
                     BorderBrush="#2A2D33"
                     BorderThickness="1"
                     CornerRadius="6"
-                    MinWidth="720"
+                    MinWidth="660"
                     MaxWidth="980"
                     HorizontalAlignment="Center"
                     VerticalAlignment="Center"
                     Padding="28,22">
 
                 <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-
-                    <Grid Grid.Column="0" VerticalAlignment="Top" Margin="0,0,22,0">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-                        <Border Grid.Row="0" Background="#0F1318"
-                                BorderBrush="#2A2D33"
-                                BorderThickness="1"
-                                CornerRadius="6"
-                                Padding="10">
-                            <Image x:Name="QrImage"
-                                   Width="250"
-                                   Height="250"
-                                   Stretch="Uniform" />
-                        </Border>
-                        <TextBlock Grid.Row="1" Text="Scan → opens the official docs on how to proceed"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="12"
-                                   Foreground="#D0B060"
-                                   HorizontalAlignment="Center"
-                                   TextAlignment="Center"
-                                   TextWrapping="Wrap"
-                                   MaxWidth="250"
-                                   Margin="0,8,0,0" />
-                    </Grid>
-
-                    <StackPanel Grid.Column="1">
-                        <TextBlock x:Name="TitleText"
+                    <!-- STATE 1: Probing / LAN Discovery (no QR code flashed yet) -->
+                    <StackPanel x:Name="ProbingPanel" Visibility="Collapsed" MaxWidth="640">
+                        <TextBlock x:Name="ProbingTitleText"
+                                   Text="Connecting to User Folders…"
                                    Foreground="{StaticResource XFilesAccentBrush}"
                                    FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                                   FontSize="17"
-                                   Text="Portal AppData — not connected"
+                                   FontSize="18"
                                    Margin="0,0,0,8" />
 
-                        <TextBlock Text="X-Files cannot reach the Xbox Developer Portal. Two things are required:"
+                        <TextBlock x:Name="ProbingMessageText"
+                                   Text="Checking Xbox Device Portal and scanning your local network for XB Homebrew Vault Relay…"
+                                   FontFamily="Consolas"
+                                   FontSize="13"
+                                   Foreground="{StaticResource XFilesForegroundBrush}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,0,0,14" />
+
+                        <ProgressBar IsIndeterminate="True"
+                                     Height="4"
+                                     Foreground="{StaticResource XFilesAccentGlowBrush}"
+                                     Background="#0F1318"
+                                     Margin="0,0,0,16" />
+
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                            <Button Style="{StaticResource ConfirmDialogButton}"
+                                    Click="OnCloseClicked">
+                                <StackPanel Orientation="Horizontal">
+                                    <Image Source="ms-appx:///Assets/GamepadButtons/abxy/b.png"
+                                           Width="18" Height="18" Margin="0,0,6,0"
+                                           VerticalAlignment="Center" />
+                                    <TextBlock Text="Cancel"
+                                               FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                                               Foreground="{StaticResource XFilesForegroundBrush}"
+                                               VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </StackPanel>
+
+                    <!-- STATE 2: XB Homebrew Vault Companion Relay detected (no QR code) -->
+                    <StackPanel x:Name="RelayDetectedPanel" Visibility="Collapsed" MaxWidth="680">
+                        <TextBlock Text="XB Homebrew Vault Detected"
+                                   Foreground="#94C43C"
+                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                                   FontSize="18"
+                                   Margin="0,0,0,6" />
+
+                        <Border Background="#132215"
+                                BorderBrush="#2E5631"
+                                BorderThickness="1"
+                                CornerRadius="4"
+                                Padding="12,8"
+                                Margin="0,0,0,12">
+                            <TextBlock x:Name="RelayHostDetailText"
+                                       Text="Companion Relay: XB Homebrew Vault"
+                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                                       FontSize="13"
+                                       Foreground="#B8E966"
+                                       TextWrapping="Wrap" />
+                        </Border>
+
+                        <TextBlock Text="X-Files detected XB Homebrew Vault on your network and will use it as a relay to access User Folders — no SSH, no loopback exemption, and no Device Portal login needed."
                                    FontFamily="Consolas"
                                    FontSize="13"
                                    Foreground="{StaticResource XFilesForegroundBrush}"
                                    TextWrapping="Wrap"
                                    Margin="0,0,0,10" />
 
-                        <TextBlock Text="1 · Loopback exemption (required once per reboot/re-install)"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                                   FontSize="13"
-                                   Foreground="#D0B060"
-                                   Margin="0,0,0,4" />
-                        <TextBlock Text="• XB Homebrew Vault (PC) — Tools → Loopback Exempt wizard"
+                        <TextBlock Text="Note: transfers route over your local network via the companion device, so large copies may be slightly slower than direct loopback."
                                    FontFamily="Consolas"
                                    FontSize="12"
-                                   Foreground="#C8CED6"
-                                   TextWrapping="Wrap"
-                                   Margin="12,0,0,2" />
-                        <TextBlock Text="• Release zip — tools/liberate-loopback.ps1 (Windows) or .sh (Linux/Android + sshpass)"
-                                   FontFamily="Consolas"
-                                   FontSize="12"
-                                   Foreground="#C8CED6"
-                                   TextWrapping="Wrap"
-                                   Margin="12,0,0,2" />
-                        <TextBlock Text="• Manual SSH + Termux — see docs, QR on the left"
-                                   FontFamily="Consolas"
-                                   FontSize="12"
-                                   Foreground="#C8CED6"
-                                   TextWrapping="Wrap"
-                                   Margin="12,0,0,8" />
-
-                        <TextBlock Text="2 · Portal credentials (saved on this console, not in the build)"
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                                   FontSize="13"
-                                   Foreground="#D0B060"
-                                   Margin="0,0,0,4" />
-                        <TextBlock Text="Set once in Developer Mode → Remote Access (user + password)."
-                                   FontFamily="Consolas"
-                                   FontSize="12"
-                                   Foreground="#C8CED6"
-                                   TextWrapping="Wrap"
-                                   Margin="12,0,0,10" />
-
-                        <ProgressBar x:Name="ReprobeProgress"
-                                     IsIndeterminate="True"
-                                     Visibility="Collapsed"
-                                     Width="280"
-                                     Height="4"
-                                     Foreground="{StaticResource XFilesAccentGlowBrush}"
-                                     Background="#1A1D23"
-                                     HorizontalAlignment="Left"
-                                     Margin="0,0,0,8" />
-
-                        <TextBlock x:Name="ReprobeResultText"
-                                   Text=""
-                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
-                                   FontSize="13"
                                    Foreground="#D0B060"
                                    TextWrapping="Wrap"
-                                   Margin="0,0,0,10" />
+                                   Margin="0,0,0,16" />
 
-                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" Margin="0,6,0,0">
-                            <Button x:Name="CredentialsBtn"
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                            <Button x:Name="RelayContinueBtn"
                                     Style="{StaticResource ConfirmDialogButton}"
-                                    Click="OnCredentialsClicked"
+                                    Click="OnRelayContinueClicked"
                                     Margin="0,0,10,0">
                                 <StackPanel Orientation="Horizontal">
                                     <Image Source="ms-appx:///Assets/GamepadButtons/abxy/a.png"
                                            Width="18" Height="18" Margin="0,0,6,0"
                                            VerticalAlignment="Center" />
-                                    <TextBlock x:Name="CredentialsBtnText"
-                                               Text="Enter credentials"
+                                    <TextBlock Text="Open User Folders"
                                                FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
                                                Foreground="{StaticResource XFilesForegroundBrush}"
                                                VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
-                            <Button x:Name="ReprobeBtn"
-                                    Style="{StaticResource ConfirmDialogButton}"
-                                    Click="OnReprobeClicked"
-                                    Margin="0,0,10,0">
-                                <StackPanel Orientation="Horizontal">
-                                    <Image Source="ms-appx:///Assets/GamepadButtons/abxy/y.png"
-                                           Width="18" Height="18" Margin="0,0,6,0"
-                                           VerticalAlignment="Center" />
-                                    <TextBlock Text="Retry"
-                                               FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
-                                               Foreground="{StaticResource XFilesForegroundBrush}"
-                                               VerticalAlignment="Center" />
-                                </StackPanel>
-                            </Button>
-                            <Button x:Name="CloseBtn"
-                                    Style="{StaticResource ConfirmDialogButton}"
+                            <Button Style="{StaticResource ConfirmDialogButton}"
                                     Click="OnCloseClicked">
                                 <StackPanel Orientation="Horizontal">
                                     <Image Source="ms-appx:///Assets/GamepadButtons/abxy/b.png"
@@ -163,6 +122,155 @@
                             </Button>
                         </StackPanel>
                     </StackPanel>
+
+                    <!-- STATE 3: Fallback Setup (shown only when neither loopback nor XBVault Relay is reachable) -->
+                    <Grid x:Name="SetupFallbackPanel" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <Grid Grid.Column="0" VerticalAlignment="Top" Margin="0,0,22,0">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Border Grid.Row="0" Background="#0F1318"
+                                    BorderBrush="#2A2D33"
+                                    BorderThickness="1"
+                                    CornerRadius="6"
+                                    Padding="10">
+                                <Image x:Name="QrImage"
+                                       Width="240"
+                                       Height="240"
+                                       Stretch="Uniform" />
+                            </Border>
+                            <TextBlock Grid.Row="1" Text="Scan → official docs for direct loopback setup"
+                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
+                                       FontSize="12"
+                                       Foreground="#D0B060"
+                                       HorizontalAlignment="Center"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap"
+                                       MaxWidth="240"
+                                       Margin="0,8,0,0" />
+                        </Grid>
+
+                        <StackPanel Grid.Column="1">
+                            <TextBlock x:Name="TitleText"
+                                       Foreground="{StaticResource XFilesAccentBrush}"
+                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                                       FontSize="17"
+                                       Text="User Folders — not connected"
+                                       Margin="0,0,0,8" />
+
+                            <TextBlock Text="X-Files could not reach Xbox Device Portal directly or find an XB Homebrew Vault Relay on your network. Choose one of the options below:"
+                                       FontFamily="Consolas"
+                                       FontSize="12.5"
+                                       Foreground="{StaticResource XFilesForegroundBrush}"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,0,10" />
+
+                            <TextBlock Text="Option 1 · XB Homebrew Vault Relay (Easiest — No SSH / No Loopback Exempt)"
+                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                                       FontSize="13"
+                                       Foreground="#94C43C"
+                                       Margin="0,0,0,4" />
+                            <TextBlock Text="• Open XB Homebrew Vault (v3.0+) on your PC or Android phone on the same Wi-Fi/LAN and connect it to this Xbox."
+                                       FontFamily="Consolas"
+                                       FontSize="12"
+                                       Foreground="#C8CED6"
+                                       TextWrapping="Wrap"
+                                       Margin="12,0,0,2" />
+                            <TextBlock Text="• Press Y (Retry / Scan) below — X-Files will detect it automatically and relay User Folders with no extra setup."
+                                       FontFamily="Consolas"
+                                       FontSize="12"
+                                       Foreground="#C8CED6"
+                                       TextWrapping="Wrap"
+                                       Margin="12,0,0,10" />
+
+                            <TextBlock Text="Option 2 · Direct Loopback (Fastest, offline)"
+                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                                       FontSize="13"
+                                       Foreground="#D0B060"
+                                       Margin="0,0,0,4" />
+                            <TextBlock Text="• Apply loopback exemption once per reboot/re-install (XB Homebrew Vault Tools, tools/liberate-loopback.ps1, or SSH — see QR)."
+                                       FontFamily="Consolas"
+                                       FontSize="12"
+                                       Foreground="#C8CED6"
+                                       TextWrapping="Wrap"
+                                       Margin="12,0,0,2" />
+                            <TextBlock Text="• Press A to enter your Xbox Developer Mode Remote Access credentials."
+                                       FontFamily="Consolas"
+                                       FontSize="12"
+                                       Foreground="#C8CED6"
+                                       TextWrapping="Wrap"
+                                       Margin="12,0,0,10" />
+
+                            <ProgressBar x:Name="ReprobeProgress"
+                                         IsIndeterminate="True"
+                                         Visibility="Collapsed"
+                                         Width="280"
+                                         Height="4"
+                                         Foreground="{StaticResource XFilesAccentGlowBrush}"
+                                         Background="#1A1D23"
+                                         HorizontalAlignment="Left"
+                                         Margin="0,0,0,8" />
+
+                            <TextBlock x:Name="ReprobeResultText"
+                                       Text=""
+                                       FontFamily="ms-appx:///Assets/Fonts/Oxanium-Regular.ttf#Oxanium"
+                                       FontSize="13"
+                                       Foreground="#D0B060"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,0,10" />
+
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" Margin="0,6,0,0">
+                                <Button x:Name="CredentialsBtn"
+                                        Style="{StaticResource ConfirmDialogButton}"
+                                        Click="OnCredentialsClicked"
+                                        Margin="0,0,10,0">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Image Source="ms-appx:///Assets/GamepadButtons/abxy/a.png"
+                                               Width="18" Height="18" Margin="0,0,6,0"
+                                               VerticalAlignment="Center" />
+                                        <TextBlock x:Name="CredentialsBtnText"
+                                                   Text="Enter credentials"
+                                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                                                   Foreground="{StaticResource XFilesForegroundBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="ReprobeBtn"
+                                        Style="{StaticResource ConfirmDialogButton}"
+                                        Click="OnReprobeClicked"
+                                        Margin="0,0,10,0">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Image Source="ms-appx:///Assets/GamepadButtons/abxy/y.png"
+                                               Width="18" Height="18" Margin="0,0,6,0"
+                                               VerticalAlignment="Center" />
+                                        <TextBlock Text="Scan / Retry"
+                                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                                                   Foreground="{StaticResource XFilesForegroundBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="CloseBtn"
+                                        Style="{StaticResource ConfirmDialogButton}"
+                                        Click="OnCloseClicked">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Image Source="ms-appx:///Assets/GamepadButtons/abxy/b.png"
+                                               Width="18" Height="18" Margin="0,0,6,0"
+                                               VerticalAlignment="Center" />
+                                        <TextBlock Text="Close"
+                                                   FontFamily="ms-appx:///Assets/Fonts/Oxanium-Bold.ttf#Oxanium"
+                                                   Foreground="{StaticResource XFilesForegroundBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </StackPanel>
+                    </Grid>
                 </Grid>
             </Border>
         </ScrollViewer>

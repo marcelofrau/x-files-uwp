@@ -17,6 +17,13 @@ namespace XFiles.Controls
         public const string DocsUrl =
             "https://github.com/marcelofrau/x-files-uwp/blob/main/docs/PORTAL-APPDATA.md";
 
+        private enum DialogMode
+        {
+            Probing,
+            RelayDetected,
+            Fallback
+        }
+
         public Action OnClosed;
         public Action CredentialsRequested;
         public Action ResetCredentialsRequested;
@@ -24,18 +31,31 @@ namespace XFiles.Controls
         public bool IsVisible => Visibility == Visibility.Visible;
 
         private readonly DispatcherTimer _successTimer;
+        private DialogMode _mode = DialogMode.Probing;
+        private bool _qrRendered;
+        private bool _connectedInvoked;
 
         public PortalSetupDialog()
         {
             this.InitializeComponent();
-            _successTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
-            _successTimer.Tick += (s, e) => { _successTimer.Stop(); Close(); };
+            _successTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2200) };
+            _successTimer.Tick += (s, e) =>
+            {
+                _successTimer.Stop();
+                ProceedIntoPortal();
+            };
         }
 
+        /// <summary>
+        /// Opens the portal connection flow. Always starts in the compact probing state
+        /// (no QR code flashed) so XB Homebrew Vault Companion Relay can be discovered
+        /// seamlessly; only falls back to the QR / loopback instructions if nothing responds.
+        /// </summary>
         public void Show(string statusLine, string autoProbeMessage = null)
         {
             Log.Info("PortalSetupDialog.Show: status=\"{Status}\"", statusLine ?? "");
             _successTimer.Stop();
+            _connectedInvoked = false;
             Canvas.SetZIndex(this, 300);
             Visibility = Visibility.Visible;
             Overlay.Visibility = Visibility.Visible;
@@ -43,12 +63,71 @@ namespace XFiles.Controls
             ReprobeProgress.Visibility = Visibility.Collapsed;
             SetButtonsEnabled(true);
             UpdateCredentialsButton();
-            RenderQr(DocsUrl);
 
-            // Auto-retry: same legal check the Retry button performs, started
-            // automatically so the modal opens already probing (feedback in place).
-            if (!DevicePortalService.IsPortalConnected)
-                StartReprobe(autoProbeMessage ?? "Probing portal…");
+            if (DevicePortalService.IsPortalConnected)
+            {
+                if (DevicePortalService.IsUsingRelay)
+                    ShowRelayDetectedState();
+                else
+                    ProceedIntoPortal();
+                return;
+            }
+
+            SetMode(DialogMode.Probing);
+            ProbingMessageText.Text = autoProbeMessage ??
+                "Checking Xbox Device Portal and scanning your local network for XB Homebrew Vault Relay…";
+            StartReprobe(ProbingMessageText.Text);
+        }
+
+        /// <summary>
+        /// Shows the XB Homebrew Vault Companion Relay notice (without QR code) when
+        /// the relay was already discovered in the background before the user opened User Folders.
+        /// </summary>
+        public void ShowRelayNotice()
+        {
+            Log.Info("PortalSetupDialog.ShowRelayNotice: host={Host}", DevicePortalService.RelayHostLabel);
+            _successTimer.Stop();
+            _connectedInvoked = false;
+            Canvas.SetZIndex(this, 300);
+            Visibility = Visibility.Visible;
+            Overlay.Visibility = Visibility.Visible;
+            ShowRelayDetectedState();
+        }
+
+        private void SetMode(DialogMode mode)
+        {
+            _mode = mode;
+            ProbingPanel.Visibility = mode == DialogMode.Probing ? Visibility.Visible : Visibility.Collapsed;
+            RelayDetectedPanel.Visibility = mode == DialogMode.RelayDetected ? Visibility.Visible : Visibility.Collapsed;
+            SetupFallbackPanel.Visibility = mode == DialogMode.Fallback ? Visibility.Visible : Visibility.Collapsed;
+
+            if (mode == DialogMode.Fallback && !_qrRendered)
+            {
+                RenderQr(DocsUrl);
+                _qrRendered = true;
+            }
+        }
+
+        private void ShowRelayDetectedState()
+        {
+            var relay = DevicePortalService.ActiveRelay;
+            RelayHostDetailText.Text = relay != null
+                ? CompanionRelayCore.FormatRelayStatus(relay)
+                : "Relay: XB Homebrew Vault";
+            SetMode(DialogMode.RelayDetected);
+            _successTimer.Interval = TimeSpan.FromMilliseconds(2200);
+            _successTimer.Start();
+        }
+
+        private void ProceedIntoPortal()
+        {
+            _successTimer.Stop();
+            if (!_connectedInvoked)
+            {
+                _connectedInvoked = true;
+                Connected?.Invoke();
+            }
+            Close();
         }
 
         private void RenderQr(string url)
@@ -60,8 +139,8 @@ namespace XFiles.Controls
                     Format = BarcodeFormat.QR_CODE,
                     Options = new EncodingOptions
                     {
-                        Width = 250,
-                        Height = 250,
+                        Width = 240,
+                        Height = 240,
                         Margin = 1
                     }
                 };
@@ -112,10 +191,16 @@ namespace XFiles.Controls
             StartCredentials();
         }
 
+        private void OnRelayContinueClicked(object sender, RoutedEventArgs e)
+        {
+            Log.Dbg("PortalSetupDialog: relay continue clicked → drilling into portal");
+            ProceedIntoPortal();
+        }
+
         private void OnReprobeClicked(object sender, RoutedEventArgs e)
         {
             Log.Dbg("PortalSetupDialog: re-probe button clicked");
-            StartReprobe();
+            StartReprobe("Scanning for Xbox Device Portal & XB Homebrew Vault Relay…");
         }
 
         private void OnCloseClicked(object sender, RoutedEventArgs e)
@@ -140,10 +225,15 @@ namespace XFiles.Controls
                     Log.Dbg("PortalSetupDialog: key {Key} → close", e.Key);
                     Close();
                     break;
+                case Windows.System.VirtualKey.GamepadA:
+                case Windows.System.VirtualKey.Enter:
+                    e.Handled = true;
+                    HandleButton(e.Key);
+                    break;
                 case Windows.System.VirtualKey.GamepadY:
                     e.Handled = true;
-                    Log.Dbg("PortalSetupDialog: Y → re-probe");
-                    StartReprobe();
+                    if (_mode == DialogMode.Fallback)
+                        StartReprobe("Scanning for Xbox Device Portal & XB Homebrew Vault Relay…");
                     break;
                 default:
                     e.Handled = true;
@@ -153,23 +243,31 @@ namespace XFiles.Controls
 
         public void HandleDPad(Windows.System.VirtualKey key)
         {
-            // Buttons are natively focusable; gamepad A/B handled at overlay level.
+            // Buttons are natively focusable; gamepad A/B/Y handled at overlay level.
         }
 
         public void HandleButton(Windows.System.VirtualKey key)
         {
-            Log.Verb("PortalSetupDialog.HandleButton: key={Key}", key);
+            Log.Verb("PortalSetupDialog.HandleButton: key={Key} mode={Mode}", key, _mode);
             switch (key)
             {
                 case Windows.System.VirtualKey.GamepadA:
                 case Windows.System.VirtualKey.Enter:
-                    if (DevicePortalService.HasCredentials)
-                        ResetCredentialsRequested?.Invoke();
-                    else
-                        StartCredentials();
+                    if (_mode == DialogMode.RelayDetected)
+                    {
+                        ProceedIntoPortal();
+                    }
+                    else if (_mode == DialogMode.Fallback)
+                    {
+                        if (DevicePortalService.HasCredentials)
+                            ResetCredentialsRequested?.Invoke();
+                        else
+                            StartCredentials();
+                    }
                     break;
                 case Windows.System.VirtualKey.GamepadY:
-                    StartReprobe();
+                    if (_mode == DialogMode.Fallback)
+                        StartReprobe("Scanning for Xbox Device Portal & XB Homebrew Vault Relay…");
                     break;
                 case Windows.System.VirtualKey.GamepadB:
                 case Windows.System.VirtualKey.Escape:
@@ -185,22 +283,28 @@ namespace XFiles.Controls
         }
 
         /// <summary>
-        /// Starts a forced portal probe with on-screen feedback. The modal must be
-        /// visible first (call Show() or open via the router). Safe to call from the
-        /// credentials flow — the connecting state is shown right where the user acts.
+        /// Starts a forced portal probe + LAN Companion Relay scan with on-screen feedback.
         /// </summary>
         public void StartReprobe(string message = "Probing portal…")
         {
-            if (ReprobeProgress.Visibility == Visibility.Visible)
+            if (ReprobeProgress.Visibility == Visibility.Visible && _mode == DialogMode.Fallback)
             {
                 Log.Dbg("PortalSetupDialog: probe already running, ignoring re-probe");
                 return;
             }
-            Log.Info("PortalSetupDialog: re-probing Device Portal");
-            ReprobeProgress.Visibility = Visibility.Visible;
-            ReprobeResultText.Text = message;
-            ReprobeResultText.Foreground = new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 208, 176, 96));
-            SetButtonsEnabled(false);
+            Log.Info("PortalSetupDialog: re-probing Device Portal & Companion Relay");
+            if (_mode == DialogMode.Fallback)
+            {
+                ReprobeProgress.Visibility = Visibility.Visible;
+                ReprobeResultText.Text = message;
+                ReprobeResultText.Foreground = new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 208, 176, 96));
+                SetButtonsEnabled(false);
+            }
+            else
+            {
+                ProbingMessageText.Text = message;
+            }
+            DevicePortalService.ProbeCompleted -= OnReprobeCompleted;
             DevicePortalService.ProbeCompleted += OnReprobeCompleted;
             DevicePortalService.ProbeAsync(force: true);
         }
@@ -210,23 +314,41 @@ namespace XFiles.Controls
             DevicePortalService.ProbeCompleted -= OnReprobeCompleted;
             _ = Dispatcher.RunAsync(CoreDispatcherPriority.Normal, () =>
             {
+                if (Visibility != Visibility.Visible) return;
+
                 ReprobeProgress.Visibility = Visibility.Collapsed;
                 SetButtonsEnabled(true);
                 UpdateCredentialsButton();
-                bool ok = DevicePortalService.IsPortalConnected;
-                if (ok)
+
+                if (DevicePortalService.IsPortalConnected)
                 {
-                    ReprobeResultText.Text = "Portal connected: " + DevicePortalService.BaseUrl;
-                    ReprobeResultText.Foreground = new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 148, 196, 60));
-                    Log.Info("PortalSetupDialog: probe succeeded — closing");
-                    Connected?.Invoke();
-                    _successTimer.Start();
+                    if (DevicePortalService.IsUsingRelay)
+                    {
+                        Log.Info("PortalSetupDialog: connected via XB Homebrew Vault Companion Relay ({Host})",
+                            DevicePortalService.RelayHostLabel);
+                        ShowRelayDetectedState();
+                    }
+                    else
+                    {
+                        Log.Info("PortalSetupDialog: connected via direct loopback ({Url}) — opening User Folders",
+                            DevicePortalService.BaseUrl);
+                        ProceedIntoPortal();
+                    }
                 }
                 else
                 {
-                    ReprobeResultText.Text = "Probe failed: " + DevicePortalService.ProbeStatus;
+                    SetMode(DialogMode.Fallback);
+                    if (DevicePortalService.RelayDetectedWithoutFilesystem)
+                    {
+                        ReprobeResultText.Text =
+                            $"XB Homebrew Vault ({DevicePortalService.RelayHostLabel}) was found, but its Relay blocked filesystem access (HTTP 403). Update XB Homebrew Vault to v3.0+.";
+                    }
+                    else
+                    {
+                        ReprobeResultText.Text = "Status: " + DevicePortalService.ProbeStatus;
+                    }
                     ReprobeResultText.Foreground = new Windows.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 224, 102, 102));
-                    Log.Warn("PortalSetupDialog: probe failed — staying open for retry");
+                    Log.Warn("PortalSetupDialog: probe failed ({Status}) — showing fallback setup", DevicePortalService.ProbeStatus);
                 }
             });
         }
