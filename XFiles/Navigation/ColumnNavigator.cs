@@ -25,6 +25,8 @@ namespace XFiles.Navigation
 
         private CancellationTokenSource _previewCts;
         private long _previewGeneration;
+        private ColumnState _openingArchiveColumn;
+        private FileEntry _openingArchive;
         private readonly ArchiveBrowser _archiveBrowser = new ArchiveBrowser();
 
         /// <summary>
@@ -480,67 +482,40 @@ namespace XFiles.Navigation
             }
         }
 
-        /// <summary>
-        /// Asks the host page for an archive password. Returns null when the user
-        /// cancels or no handler is registered.
-        /// </summary>
-        /// <summary>
-        /// Re-opens a remote archive with a password: opens a fresh network stream
-        /// and registers it in the archive browser under the same virtual key.
-        /// Returns the entry list, or null on failure.
-        /// </summary>
-        private async Task<IReadOnlyList<FileEntry>> ReopenNetworkArchiveWithPasswordAsync(
+        /// <summary>Opens, indexes, and lists a remote archive under its virtual key.</summary>
+        private async Task<(IReadOnlyList<FileEntry> Entries, ArchiveOpenStatus Status)> ListNetworkArchiveAsync(
             string archiveKey, FileEntry archiveEntry, string password)
         {
-            const int ArchiveTimeoutMs = 15_000;
-            Log.Info("ColumnNavigator.Network: reopening remote archive with password, key={Key}", archiveKey);
+            return await AwaitArchiveReadAsync(OpenAndListAsync(), archiveEntry.Name);
 
-            Stream stream = await OpenNetworkStreamAsync(
-                archiveEntry.NetworkLocationId, archiveEntry.NetworkShareName, archiveEntry.NetworkPath);
-            if (stream == null) return null;
+            async Task<(IReadOnlyList<FileEntry>, ArchiveOpenStatus)> OpenAndListAsync()
+            {
+                Stream stream = await OpenNetworkStreamAsync(
+                    archiveEntry.NetworkLocationId, archiveEntry.NetworkShareName, archiveEntry.NetworkPath);
+                if (stream == null) return (null, ArchiveOpenStatus.Failed);
 
-            var openTask = Task.Run(() =>
-            {
-                var st = ArchiveOpenStatus.Ok;
-                bool ok = _archiveBrowser.TryOpenArchiveFromStream(archiveKey, stream, password, out st);
-                return (ok, st);
-            });
-            var openDone = await Task.WhenAny(openTask, Task.Delay(ArchiveTimeoutMs));
-            if (openDone != openTask)
-            {
-                // The task still owns the stream — do not dispose it here.
-                Log.Warn("ColumnNavigator.Network: reopening remote archive with password timed out");
-                return null;
+                return await Task.Run<(IReadOnlyList<FileEntry>, ArchiveOpenStatus)>(() =>
+                {
+                    var budget = new ArchiveReadBudget(stream, TimeSpan.FromSeconds(15));
+                    if (!_archiveBrowser.TryOpenArchiveFromStream(archiveKey, budget, password, out var status))
+                        return (null, status);
+                    var entries = _archiveBrowser.ListEntries(archiveKey, "", password, out status);
+                    return (entries, status);
+                });
             }
+        }
 
-            var openResult = await openTask;
-            if (!openResult.ok)
+        private static async Task<T> AwaitArchiveReadAsync<T>(Task<T> read, string archiveName)
+        {
+            using (var warning = new CancellationTokenSource())
             {
-                Log.Warn("ColumnNavigator.Network: reopening remote archive with password failed (status {Status})", openResult.st);
-                return null;
+                if (await Task.WhenAny(read, Task.Delay(TimeSpan.FromSeconds(15), warning.Token)) != read)
+                    Log.Warn("ColumnNavigator: archive read is slow for {Name}; waiting for the transport to finish", archiveName);
+                warning.Cancel();
+                // SharpCompress reads synchronously. Keep the stream owned by this
+                // operation until it finishes; never start a second transfer on a timeout.
+                return await read;
             }
-
-            var listTask = Task.Run(() =>
-            {
-                var st = ArchiveOpenStatus.Ok;
-                var list = _archiveBrowser.ListEntries(archiveKey, "", password, out st);
-                return (list, st);
-            });
-            var listDone = await Task.WhenAny(listTask, Task.Delay(ArchiveTimeoutMs));
-            if (listDone != listTask)
-            {
-                Log.Warn("ColumnNavigator.Network: listing remote archive (passworded) timed out");
-                return null;
-            }
-
-            var listResult = await listTask;
-            if (listResult.st == ArchiveOpenStatus.PasswordRequired)
-            {
-                Log.Warn("ColumnNavigator.Network: password rejected for remote archive {Key}", archiveKey);
-                return null;
-            }
-
-            return listResult.list;
         }
         private async Task<string> RequestArchivePasswordAsync(string archivePath)
         {
@@ -593,16 +568,37 @@ namespace XFiles.Navigation
         /// Lists the entries of an archive, prompting for the password when the
         /// archive is encrypted. Returns null when the prompt was cancelled.
         /// </summary>
-        private async Task<IReadOnlyList<FileEntry>> ListArchiveEntriesAsync(string archivePath, string internalPath)
+        private Task<IReadOnlyList<FileEntry>> ListArchiveEntriesAsync(
+            string archivePath, string internalPath, string archiveName, Func<bool> isCurrent)
         {
-            var entries = _archiveBrowser.ListEntries(archivePath, internalPath, null, out ArchiveOpenStatus status);
-            if (status != ArchiveOpenStatus.PasswordRequired)
-                return entries;
+            return ListArchiveWithPasswordAsync(archiveName, isCurrent, password => Task.Run(() =>
+            {
+                var entries = _archiveBrowser.ListEntries(archivePath, internalPath, password, out var status);
+                return (entries, status);
+            }));
+        }
 
-            string password = await RequestArchivePasswordAsync(archivePath);
-            if (password == null) return null;
-
-            return _archiveBrowser.ListEntries(archivePath, internalPath, password, out ArchiveOpenStatus _);
+        private async Task<IReadOnlyList<FileEntry>> ListArchiveWithPasswordAsync(
+            string archiveName, Func<bool> isCurrent,
+            Func<string, Task<(IReadOnlyList<FileEntry> Entries, ArchiveOpenStatus Status)>> list)
+        {
+            string password = null;
+            while (isCurrent())
+            {
+                var result = await list(password);
+                if (!isCurrent()) return null;
+                if (result.Status == ArchiveOpenStatus.Ok) return result.Entries;
+                if (result.Status != ArchiveOpenStatus.PasswordRequired)
+                {
+                    Log.Warn("ColumnNavigator: could not list archive {Name} ({Status})", archiveName, result.Status);
+                    Error?.Invoke($"Could not open the archive: {archiveName}");
+                    return null;
+                }
+                password = await RequestArchivePasswordAsync(
+                    password == null ? archiveName : $"{archiveName} (could not unlock; try again)");
+                if (password == null) return null;
+            }
+            return null;
         }
 
         /// <summary>
@@ -610,35 +606,7 @@ namespace XFiles.Navigation
         /// </summary>
         private async Task DrillIntoArchiveAsync(FileEntry archiveEntry)
         {
-            ++_previewGeneration;
-            Log.Info("ColumnNavigator: drilling into archive {Path}", archiveEntry.FullPath);
-
-            // Load archive root contents BEFORE pushing history: an encrypted archive
-            // whose password was cancelled must not leave a bogus column behind.
-            var entries = await ListArchiveEntriesAsync(archiveEntry.FullPath, "");
-            if (entries == null) return;
-
-            // Push current state to history
-            _history.Push(CloneForHistory(_current));
-
-            _current = new ColumnState
-            {
-                Path = archiveEntry.FullPath,
-                Label = archiveEntry.Name,
-                Entries = entries.ToList(),
-                IsArchive = true,
-                ArchiveRootPath = archiveEntry.FullPath,
-                ArchiveInternalPath = "",
-                PortalKnownFolder = _current.PortalKnownFolder,
-                PortalPackageFullName = _current.PortalPackageFullName,
-                PortalPath = _current.PortalPath
-            };
-            _current.ClearSearch();
-
-            // Update preview: show first item of new current
-            await UpdatePreviewAsync();
-
-            ColumnsChanged?.Invoke();
+            await DrillIntoArchiveDirectoryAsync(archiveEntry, archiveEntry.FullPath, "");
         }
 
         /// <summary>
@@ -708,39 +676,54 @@ namespace XFiles.Navigation
         /// </summary>
         private async Task DrillIntoArchiveSubdirectoryAsync(FileEntry dirEntry)
         {
+            await DrillIntoArchiveDirectoryAsync(dirEntry, dirEntry.ArchiveRootPath, dirEntry.ArchiveInternalPath);
+        }
+
+        private async Task DrillIntoArchiveDirectoryAsync(FileEntry entry, string archivePath, string internalPath)
+        {
+            if (_openingArchive != null) return;
+            var origin = _current;
+            bool IsCurrent() => ReferenceEquals(_current, origin) &&
+                ReferenceEquals(origin.GetSelectedEntry(), entry);
+            _openingArchiveColumn = origin;
+            _openingArchive = entry;
             ++_previewGeneration;
-            Log.Info("ColumnNavigator: drilling into archive subdirectory {Archive}|{Internal}",
-                dirEntry.ArchiveRootPath, dirEntry.ArchiveInternalPath);
-
-            // Load subdirectory contents BEFORE pushing history so cancelled prompts
-            // never leave a phantom history entry behind.
-            var entries = await ListArchiveEntriesAsync(dirEntry.ArchiveRootPath, dirEntry.ArchiveInternalPath);
-            if (entries == null) return;
-
-            _history.Push(CloneForHistory(_current));
-
-            _current = new ColumnState
+            try
             {
-                Path = dirEntry.FullPath,
-                Label = dirEntry.Name,
-                Entries = entries.ToList(),
-                IsArchive = true,
-                ArchiveRootPath = dirEntry.ArchiveRootPath,
-                ArchiveInternalPath = dirEntry.ArchiveInternalPath,
-                IsNetwork = _current.IsNetwork,
-                NetworkLocationId = _current.NetworkLocationId,
-                NetworkShareName = _current.NetworkShareName,
-                NetworkPath = _current.NetworkPath,
-                PortalKnownFolder = _current.PortalKnownFolder,
-                PortalPackageFullName = _current.PortalPackageFullName,
-                PortalPath = _current.PortalPath
-            };
-            _current.ClearSearch();
+                Log.Info("ColumnNavigator: drilling into archive {Archive}|{Internal}", archivePath, internalPath);
+                PreviewLoadingChanged?.Invoke(true);
+                var entries = await ListArchiveEntriesAsync(archivePath, internalPath, origin.IsArchive ? origin.Label : entry.Name, IsCurrent);
+                if (entries == null || !IsCurrent()) return;
 
-            // Update preview: show first item of new current
-            await UpdatePreviewAsync();
-
-            ColumnsChanged?.Invoke();
+                _history.Push(CloneForHistory(origin));
+                _current = new ColumnState
+                {
+                    Path = entry.FullPath,
+                    Label = entry.Name,
+                    Entries = entries.ToList(),
+                    IsArchive = true,
+                    ArchiveRootPath = archivePath,
+                    ArchiveInternalPath = internalPath,
+                    IsNetwork = origin.IsNetwork,
+                    NetworkLocationId = origin.NetworkLocationId,
+                    NetworkShareName = origin.NetworkShareName,
+                    NetworkPath = origin.NetworkPath,
+                    NetworkProtocol = origin.NetworkProtocol,
+                    PortalKnownFolder = origin.PortalKnownFolder,
+                    PortalPackageFullName = origin.PortalPackageFullName,
+                    PortalPath = origin.PortalPath
+                };
+                _current.ClearSearch();
+                _preview = null;
+                ColumnsChanged?.Invoke();
+                _ = RefreshAfterNavigationAsync(null, _previewGeneration, loadGamelist: false);
+            }
+            finally
+            {
+                _openingArchive = null;
+                _openingArchiveColumn = null;
+                PreviewLoadingChanged?.Invoke(false);
+            }
         }
 
         /// <summary>
@@ -1152,20 +1135,23 @@ namespace XFiles.Navigation
         /// </summary>
         private async Task DrillIntoNetworkArchiveAsync(FileEntry archiveEntry)
         {
-            if (IsNetworkBusyOrReset())
+            if (_openingArchive != null || IsNetworkBusyOrReset())
             {
                 Log.Verb("ColumnNavigator.Network: archive drill-in ignored — network navigation in progress");
                 return;
             }
             SetNetworkBusy();
+            var busySince = _networkBusySince;
+            var origin = _current;
+            _openingArchiveColumn = origin;
+            _openingArchive = archiveEntry;
+            // Preview refreshes can run for the very same selection while the archive
+            // opens. Only leaving the column or selecting a different entry cancels it.
+            bool LeftArchive() => !ReferenceEquals(_current, origin) ||
+                !ReferenceEquals(origin.GetSelectedEntry(), archiveEntry);
             try
             {
                 ++_previewGeneration;
-                // Capture the generation so we can abort this drill-in if the user
-                // navigates (moves selection / changes column) while the large archive
-                // is downloading to cache — a selection change bumps _previewGeneration
-                // via UpdatePreviewAsync, so any drift means "user moved on".
-                long gen = _previewGeneration;
                 Log.Info("ColumnNavigator.Network: drilling into remote archive {Name}", archiveEntry.Name);
                 PreviewLoadingChanged?.Invoke(true);
 
@@ -1174,101 +1160,32 @@ namespace XFiles.Navigation
                 // phantom entry on the history stack.
                 var prevColumnSnapshot = CloneForHistory(_current);
 
-                // Try to open the archive directly from the remote stream — ZIP's
-                // central directory is at the end of the file, so SharpCompress
-                // only needs a few seeks, not the whole file (a 300MB zip lists in
-                // ~1-2s instead of downloading 300MB). Falls back to a full local
-                // cache download if the stream can't be opened as an archive.
                 // Key without '|' — ArchiveBrowser's "archive|internal" addressing
                 // splits on the first pipe, so the virtual key must not contain one.
                 string archiveKey = $"net~{archiveEntry.NetworkLocationId}~{archiveEntry.NetworkShareName}~{archiveEntry.NetworkPath}";
                 IReadOnlyList<FileEntry> entries = null;
-                // Large archives over a reopen-per-seek transport (FTP/SFTP) are NOT
-                // worth opening in random-access mode: enumerating the central directory
-                // re-opens the stream on every seek and freezes the shared session.
-                // Go straight to a full local cache download, shown via PreviewLoading.
                 bool useStream = !FilePreviewLimits.ShouldDeferNetworkArchivePreview(archiveEntry.SizeBytes);
-                Stream remoteStream = useStream ? await OpenNetworkStreamAsync(
-                    archiveEntry.NetworkLocationId, archiveEntry.NetworkShareName, archiveEntry.NetworkPath) : null;
-                bool openedFromStream = false;
-                bool archivePasswordAbort = false;
-                if (remoteStream != null)
+                if (useStream)
                 {
-                    // Hard timeout so a slow remote open/list can't freeze the app or the
-                    // shared session. On timeout we fall back to full local caching.
-                    const int ArchiveTimeoutMs = 15_000;
-                    var openTask = Task.Run(() =>
-                    {
-                        var st = ArchiveOpenStatus.Ok;
-                        bool ok = _archiveBrowser.TryOpenArchiveFromStream(archiveKey, remoteStream, null, out st);
-                        return (ok, st);
-                    });
-                    var openDone = await Task.WhenAny(openTask, Task.Delay(ArchiveTimeoutMs));
-                    if (openDone == openTask)
-                    {
-                        var openResult = await openTask;
-                        openedFromStream = openResult.ok;
-                        if (openedFromStream)
-                        {
-                            // Enumerating entries (RAR central dir over a reopen-per-seek
-                            // FTP/SFTP stream) is the heavy step — it is the actual freeze
-                            // point, so it gets the same hard timeout + background thread.
-                            var listTask = Task.Run(() =>
-                            {
-                                var st = ArchiveOpenStatus.Ok;
-                                var list = _archiveBrowser.ListEntries(archiveKey, "", null, out st);
-                                return (list, st);
-                            });
-                            var listDone = await Task.WhenAny(listTask, Task.Delay(ArchiveTimeoutMs));
-                            if (listDone == listTask)
-                            {
-                                var listResult = await listTask;
-                                entries = listResult.list;
+                    var result = await ListNetworkArchiveAsync(archiveKey, archiveEntry, null);
+                    if (LeftArchive()) return;
 
-                                // Encrypted remote archive — the names may be visible but the
-                                // content (or the header) needs a password.
-                                if (listResult.st == ArchiveOpenStatus.PasswordRequired)
-                                {
-                                    string password = await RequestArchivePasswordAsync(archiveKey);
-                                    if (password == null)
-                                    {
-                                        // User cancelled — do NOT fall back to downloading the
-                                        // whole archive just to fail on the same password.
-                                        archivePasswordAbort = true;
-                                    }
-                                    else
-                                    {
-                                        entries = await ReopenNetworkArchiveWithPasswordAsync(archiveKey, archiveEntry, password);
-                                        if (entries == null) archivePasswordAbort = true;
-                                    }
-                                }
-                            }
-                            else
-                                Log.Warn("ColumnNavigator.Network: listing remote archive timed out — falling back to cache");
-                        }
-                        else if (openResult.st == ArchiveOpenStatus.PasswordRequired)
-                        {
-                            // Encrypted header — ask for the password and open the remote
-                            // stream again with it.
-                            string password = await RequestArchivePasswordAsync(archiveKey);
-                            if (password == null)
-                            {
-                                archivePasswordAbort = true;
-                            }
-                            else
-                            {
-                                entries = await ReopenNetworkArchiveWithPasswordAsync(archiveKey, archiveEntry, password);
-                                if (entries == null) archivePasswordAbort = true;
-                            }
-                        }
+                    if (result.Status == ArchiveOpenStatus.Ok)
+                        entries = result.Entries;
+                    else if (result.Status == ArchiveOpenStatus.PasswordRequired)
+                    {
+                        entries = await ListArchiveWithPasswordAsync(archiveEntry.Name, () => !LeftArchive(),
+                            password => password == null ? Task.FromResult(result)
+                                : ListNetworkArchiveAsync(archiveKey, archiveEntry, password));
+                        if (entries == null) return;
                     }
                     else
-                        Log.Warn("ColumnNavigator.Network: opening remote archive timed out — falling back to cache");
+                        Log.Warn("ColumnNavigator.Network: stream listing failed for {Name}; trying the local cache", archiveEntry.Name);
                 }
-                if (archivePasswordAbort)
+
+                if (LeftArchive())
                 {
-                    // Cancelled prompt or wrong password: stay on current column.
-                    Log.Info("ColumnNavigator.Network: archive drill-in aborted — password not supplied for '{Name}'", archiveEntry.Name);
+                    Log.Info("ColumnNavigator.Network: archive drill-in aborted — selection changed while opening '{Name}'", archiveEntry.Name);
                     return;
                 }
 
@@ -1279,9 +1196,9 @@ namespace XFiles.Navigation
                     string tempPath = await CacheNetworkFileAsync(
                         archiveEntry,
                         f => NetworkCacheProgressed?.Invoke(f),
-                        () => gen != _previewGeneration);
+                        LeftArchive);
                     // User navigated away during the download — abandon the drill-in.
-                    if (gen != _previewGeneration)
+                    if (LeftArchive())
                     {
                         Log.Info("ColumnNavigator.Network: archive drill-in aborted — user moved while caching '{Name}'", archiveEntry.Name);
                         return;
@@ -1294,18 +1211,19 @@ namespace XFiles.Navigation
                     // the temp path, so the column must use it as the archive key (the
                     // virtual key would miss the cache when entries are opened).
                     archiveKey = tempPath;
-                    entries = _archiveBrowser.ListEntries(tempPath, "");
+                    entries = await ListArchiveEntriesAsync(tempPath, "", archiveEntry.Name, () => !LeftArchive());
+                    if (entries == null) return;
                 }
 
                 // User navigated away while the stream open/list was in flight — abort.
-                if (gen != _previewGeneration)
+                if (LeftArchive())
                 {
                     Log.Info("ColumnNavigator.Network: archive drill-in aborted — user moved during open/list of '{Name}'", archiveEntry.Name);
                     return;
                 }
 
                 Log.Info("ColumnNavigator.Network: archive drill-in '{Name}' opened stream={UseStream} count={Count} key={Key}",
-                    archiveEntry.Name, useStream, entries?.Count ?? -1, archiveKey);
+                    archiveEntry.Name, archiveKey.StartsWith("net~", StringComparison.Ordinal), entries.Count, archiveKey);
 
                 _history.Push(prevColumnSnapshot);
                 _current = new ColumnState
@@ -1324,12 +1242,16 @@ namespace XFiles.Navigation
                 };
                 _current.ClearSearch();
 
-                await UpdatePreviewAsync();
+                _preview = null;
                 ColumnsChanged?.Invoke();
+                _ = RefreshAfterNavigationAsync(null, _previewGeneration, loadGamelist: false);
             }
             finally
             {
-                _networkBusy = false;
+                _openingArchive = null;
+                _openingArchiveColumn = null;
+                if (_networkBusySince == busySince)
+                    _networkBusy = false;
                 PreviewLoadingChanged?.Invoke(false);
             }
         }
@@ -1717,7 +1639,7 @@ namespace XFiles.Navigation
 
             // If returning to a network column, reload (locations may have changed after
             // add/rename/delete; remote listings are reloaded for freshness).
-            if (_current.IsNetwork)
+            if (_current.IsNetwork && !_current.IsArchive)
             {
                 await ReloadNetworkColumnAsync(_current);
             }
@@ -2061,6 +1983,11 @@ namespace XFiles.Navigation
 
                     if (FilePreviewService.IsArchiveFile(previewExt))
                     {
+                        var origin = _current;
+                        bool IsCurrent() => _previewGeneration == gen && ReferenceEquals(_current, origin) &&
+                            ReferenceEquals(origin.GetSelectedEntry(), selected);
+                        if (!IsCurrent()) return;
+
                         // Large remote zips must NOT be auto-listed in the hover preview:
                         // listing opens the whole file over the network stream (and, for
                         // FTP, reopens it on every seek), freezing the shared session. Fall
@@ -2093,22 +2020,20 @@ namespace XFiles.Navigation
                             using (var stream = await BrowserFor(config.Protocol).OpenReadAsync(
                                 config, share, path, CancellationToken.None))
                             {
-                                        if (stream != null && stream.Length > 0)
-                                        {
-                                            Log.Dbg("ColumnNavigator.Network: hover archive '{Name}' listing (len={Len}B)",
-                                                selected.Name, stream.Length);
-                                            var entries = await ListArchiveEntriesFromStreamWithTimeoutAsync(
-                                                stream, selected.Name);
-                                            if (entries != null)
-                                            {
-                                                Log.Dbg("ColumnNavigator.Network: hover archive '{Name}' listed {Count} entries",
-                                                    selected.Name, entries.Count);
-                                                string archiveKey = $"net~{config.Id}~{share}~{path}";
+                                if (!IsCurrent()) return;
+                                if (stream != null && stream.Length > 0 && stream.CanSeek)
+                                {
+                                    List<FileEntry> entries = await AwaitArchiveReadAsync(Task.Run(() =>
+                                        ListArchiveEntriesFromStream(new ArchiveReadBudget(stream, TimeSpan.FromSeconds(15)),
+                                            selected.Name)), selected.Name);
+                                    if (!IsCurrent()) return;
+                                    if (entries != null)
+                                    {
+                                        string archiveKey = $"net~{config.Id}~{share}~{path}";
                                         _preview = new ColumnState
                                         {
                                             Path = archiveKey,
                                             Label = selected.Name,
-                                            IsFilePreview = false,
                                             IsNetwork = true,
                                             NetworkLocationId = config.Id,
                                             NetworkShareName = share,
@@ -2116,26 +2041,21 @@ namespace XFiles.Navigation
                                             NetworkProtocol = config.Protocol,
                                             IsArchive = true,
                                             ArchiveRootPath = archiveKey,
-                                            ArchiveInternalPath = ""
+                                            ArchiveInternalPath = "",
+                                            Entries = entries,
+                                            AllEntries = entries
                                         };
-                                        _preview.Entries = entries;
-                                        _preview.AllEntries = entries;
                                         return;
                                     }
                                 }
                             }
                         }
-                        catch (NetworkOperationException ex)
-                        {
-                            Log.Warn("ColumnNavigator.Network: archive preview failed '{Name}': {Reason}",
-                                selected.Name, ex.Reason);
-                        }
                         catch (Exception ex)
                         {
-                            Log.Warn("ColumnNavigator.Network: archive preview error '{Name}': {Error}",
-                                selected.Name, ex.Message);
+                            Log.Warn("ColumnNavigator.Network: archive preview failed for {Name}", selected.Name, ex);
                         }
 
+                        if (!IsCurrent()) return;
                         _preview = new ColumnState
                         {
                             Path = null,
@@ -2422,6 +2342,13 @@ namespace XFiles.Navigation
         /// </summary>
         public async Task OnSelectionChangedAsync()
         {
+            if (_openingArchive != null && ReferenceEquals(_current, _openingArchiveColumn) &&
+                ReferenceEquals(_current.GetSelectedEntry(), _openingArchive))
+            {
+                Log.Dbg("ColumnNavigator: skipping debounced preview while opening the selected archive");
+                return;
+            }
+
             _previewCts?.Cancel();
             _previewCts?.Dispose();
             _previewCts = new CancellationTokenSource();
@@ -2436,7 +2363,8 @@ namespace XFiles.Navigation
                 return;
             }
 
-            PreviewChanged?.Invoke();
+            if (!token.IsCancellationRequested)
+                PreviewChanged?.Invoke();
         }
 
         /// <summary>
@@ -2737,37 +2665,13 @@ namespace XFiles.Navigation
         /// shared session. Returns null on failure or timeout — callers fall back to the
         /// "Press A to browse" card.
         /// </summary>
-        private static async Task<List<FileEntry>> ListArchiveEntriesFromStreamWithTimeoutAsync(
-            Stream stream, string archiveName)
-        {
-            const int TimeoutMs = 15_000;
-            try
-            {
-                var listTask = Task.Run(() => ListArchiveEntriesFromStream(stream, archiveName));
-                var timeoutTask = Task.Delay(TimeoutMs);
-                var completed = await Task.WhenAny(listTask, timeoutTask);
-                if (completed != listTask)
-                {
-                    Log.Warn("ColumnNavigator: archive preview timed out after {Timeout}s for {Name}",
-                        TimeoutMs / 1000, archiveName);
-                    return null;
-                }
-                return await listTask;
-            }
-            catch (Exception ex)
-            {
-                Log.Dbg("ColumnNavigator: archive preview task failed for {Name}: {Error}",
-                    archiveName, ex.Message);
-                return null;
-            }
-        }
-
         private static List<FileEntry> ListArchiveEntriesFromStream(Stream stream, string archiveName)
         {
             try
             {
                 Log.Dbg("ColumnNavigator: opening stream archive '{Name}'", archiveName);
-                using (var archive = SharpCompress.Archives.ArchiveFactory.Open(stream))
+                using (var archive = SharpCompress.Archives.ArchiveFactory.Open(stream,
+                    new SharpCompress.Readers.ReaderOptions { LeaveStreamOpen = true }))
                 {
                     var entries = new List<FileEntry>();
                     foreach (var entry in archive.Entries.Where(e => !e.IsDirectory))
@@ -2882,7 +2786,13 @@ namespace XFiles.Navigation
 
         public async Task LoadArchiveDirectoryAsync(ArchiveBrowser archiveBrowser, string archivePath, string subPath)
         {
-            _allEntries = archiveBrowser.ListEntries(archivePath, subPath).ToList();
+            var result = await Task.Run(() =>
+            {
+                var entries = archiveBrowser.ListEntries(archivePath, subPath, null, out var status);
+                return (Entries: entries, Status: status);
+            });
+            if (result.Status == ArchiveOpenStatus.Failed) return;
+            _allEntries = result.Entries.ToList();
             AllEntries = _allEntries;
             Entries = new List<FileEntry>(_allEntries);
             if (SelectedIndex == 0 && Entries.Count > 0)

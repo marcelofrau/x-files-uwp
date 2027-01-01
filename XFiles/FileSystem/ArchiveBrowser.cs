@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using SharpCompress.Archives;
@@ -24,6 +25,49 @@ namespace XFiles.FileSystem
         Failed = 2
     }
 
+    // Archive parsing is synchronous. Bound new reads and seeks during indexing;
+    // an already running I/O call still uses the transport's own timeout.
+    internal sealed class ArchiveReadBudget : Stream
+    {
+        private readonly Stream _stream;
+        private readonly TimeSpan _limit;
+        private readonly Stopwatch _elapsed = Stopwatch.StartNew();
+        private bool _disposed;
+
+        public ArchiveReadBudget(Stream stream, TimeSpan limit)
+        {
+            _stream = stream;
+            _limit = limit;
+        }
+
+        public void Complete() { CheckTime(); _elapsed.Stop(); }
+        private void CheckTime()
+        {
+            if (_elapsed.IsRunning && _elapsed.Elapsed >= _limit)
+                throw new TimeoutException("Timed out reading archive headers.");
+        }
+
+        public override bool CanRead => _stream.CanRead;
+        public override bool CanSeek => _stream.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => _stream.Length;
+        public override long Position { get => _stream.Position; set => Seek(value, SeekOrigin.Begin); }
+        public override int Read(byte[] buffer, int offset, int count) { CheckTime(); return _stream.Read(buffer, offset, count); }
+        public override long Seek(long offset, SeekOrigin origin) { CheckTime(); return _stream.Seek(offset, origin); }
+        public override void Flush() => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && !_disposed)
+            {
+                _disposed = true;
+                _stream.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     /// <summary>
     /// Browse compressed archives (zip/7z/rar) as virtual folders.
     /// Uses SharpCompress for format-agnostic reading.
@@ -43,6 +87,8 @@ namespace XFiles.FileSystem
                 new List<(string path, bool isDir, long size, DateTimeOffset? modified)>();
             public readonly HashSet<string> AllDirs =
                 new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public bool HasEncryptedFiles;
+            public bool HasPassword;
         }
 
         private readonly Dictionary<string, IArchive> _archiveCache = new Dictionary<string, IArchive>(StringComparer.OrdinalIgnoreCase);
@@ -155,7 +201,9 @@ namespace XFiles.FileSystem
             try
             {
                 internalPath = NormalizeInternalPath(internalPath);
-                ArchiveIndex idx = GetOrBuildIndex(archive);
+                ArchiveIndex idx = GetIndex(archive);
+                if (idx.HasEncryptedFiles && !idx.HasPassword)
+                    status = ArchiveOpenStatus.PasswordRequired;
                 var allEntryPaths = idx.AllEntryPaths;
                 var allDirs = idx.AllDirs;
 
@@ -279,7 +327,7 @@ namespace XFiles.FileSystem
                     ? ""
                     : internalPath.Replace('\\', '/').Trim('/');
 
-                ArchiveIndex idx = GetOrBuildIndex(archive);
+                ArchiveIndex idx = GetIndex(archive);
                 var flat = new List<(string path, bool isDir, long size)>(idx.AllEntryPaths.Count);
                 foreach (var item in idx.AllEntryPaths)
                 {
@@ -317,7 +365,7 @@ namespace XFiles.FileSystem
             try
             {
                 internalPath = NormalizeInternalPath(internalPath);
-                ArchiveIndex idx = GetOrBuildIndex(archive);
+                ArchiveIndex idx = GetIndex(archive);
                 var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 foreach (string dirPath in idx.AllDirs)
@@ -395,7 +443,7 @@ namespace XFiles.FileSystem
                     internalEntryPath = internalEntryPath.Replace('\\', '/').Trim('/');
 
                     // Find the entry via cached O(1) index
-                    ArchiveIndex idx = GetOrBuildIndex(archive);
+                    ArchiveIndex idx = GetIndex(archive);
                     if (!idx.EntriesByPath.TryGetValue(internalEntryPath, out IArchiveEntry entry) || entry == null)
                     {
                         Log.Warn("ArchiveBrowser.OpenEntryStream: entry not found: {Path}", internalEntryPath);
@@ -480,60 +528,16 @@ namespace XFiles.FileSystem
         public bool TryOpenArchiveFromStream(
             string archiveKey, Stream stream, string password, out ArchiveOpenStatus status)
         {
-            status = ArchiveOpenStatus.Ok;
+            status = ArchiveOpenStatus.Failed;
             if (stream == null) return false;
-            lock (_lock)
+            if (TryGetCachedArchive(archiveKey, ref password, out _))
             {
-                string cacheKey = CacheKey(archiveKey, password);
-
-                if (_archiveCache.ContainsKey(cacheKey))
-                {
-                    // Already open — discard the redundant stream.
-                    try { stream.Dispose(); } catch { }
-                    return true;
-                }
-
-                try
-                {
-                    if (!stream.CanSeek)
-                    {
-                        Log.Warn("ArchiveBrowser: archive stream is not seekable: {Key}", archiveKey);
-                        try { stream.Dispose(); } catch { }
-                        status = ArchiveOpenStatus.Failed;
-                        return false;
-                    }
-
-                    if (stream.Length == 0)
-                    {
-                        Log.Warn("ArchiveBrowser: archive stream is empty, treating as no entries: {Key}", archiveKey);
-                        try { stream.Dispose(); } catch { }
-                        status = ArchiveOpenStatus.Failed;
-                        return false;
-                    }
-
-                    IArchive archive = OpenArchive(stream, password);
-                    VerifyZipPasswordIfNeeded(archive, password);
-                    _archiveCache[cacheKey] = archive;
-                    Log.Info("ArchiveBrowser: opened archive from stream {Key} ({Size} bytes){Pwd}",
-                        archiveKey, stream.Length, string.IsNullOrEmpty(password) ? "" : " [with password]");
-                    if (!string.IsNullOrEmpty(password)) _passwords[archiveKey] = password;
-                    return true;
-                }
-                catch (CryptographicException ex)
-                {
-                    status = ArchiveOpenStatus.PasswordRequired;
-                    Log.Dbg("ArchiveBrowser: password required for stream {Key}: {Error}", archiveKey, ex.Message);
-                    try { stream.Dispose(); } catch { }
-                    return false;
-                }
-                catch (Exception ex)
-                {
-                    status = ArchiveOpenStatus.Failed;
-                    Log.Warn("ArchiveBrowser: failed to open archive from stream {Key}", archiveKey, ex);
-                    try { stream.Dispose(); } catch { }
-                    return false;
-                }
+                DisposeArchiveResource(stream);
+                status = ArchiveOpenStatus.Ok;
+                return true;
             }
+
+            return OpenAndCacheArchive(archiveKey, stream, password, out status, allowLockedListing: false) != null;
         }
 
         public void Dispose()
@@ -550,60 +554,60 @@ namespace XFiles.FileSystem
             }
         }
 
-        private ArchiveIndex GetOrBuildIndex(IArchive archive)
+        private ArchiveIndex GetIndex(IArchive archive)
         {
             lock (_lock)
+                return _indexCache[archive];
+        }
+
+        private static ArchiveIndex BuildIndex(IArchive archive)
+        {
+            var idx = new ArchiveIndex();
+            var explicitDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in archive.Entries)
             {
-                if (_indexCache.TryGetValue(archive, out ArchiveIndex cached))
-                    return cached;
+                string entryPath = entry.Key;
+                if (string.IsNullOrEmpty(entryPath)) continue;
 
-                var idx = new ArchiveIndex();
-                var explicitDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var entry in archive.Entries)
+                entryPath = entryPath.Replace('\\', '/').Trim('/');
+                if (string.IsNullOrEmpty(entryPath)) continue;
+
+                idx.AllEntryPaths.Add((entryPath, entry.IsDirectory, (long)entry.Size, entry.LastModifiedTime));
+                idx.HasEncryptedFiles |= !entry.IsDirectory && entry.IsEncrypted;
+
+                if (entry.IsDirectory)
                 {
-                    string entryPath = entry.Key;
-                    if (string.IsNullOrEmpty(entryPath)) continue;
-
-                    entryPath = entryPath.Replace('\\', '/').Trim('/');
-                    if (string.IsNullOrEmpty(entryPath)) continue;
-
-                    idx.AllEntryPaths.Add((entryPath, entry.IsDirectory, (long)entry.Size, entry.LastModifiedTime));
-
-                    if (entry.IsDirectory)
-                    {
-                        explicitDirs.Add(entryPath.TrimEnd('/'));
-                    }
-                    else if (!idx.EntriesByPath.ContainsKey(entryPath))
-                    {
-                        idx.EntriesByPath[entryPath] = entry;
-                    }
+                    explicitDirs.Add(entryPath.TrimEnd('/'));
                 }
-
-                var inferredDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var item in idx.AllEntryPaths)
+                else if (!idx.EntriesByPath.ContainsKey(entryPath))
                 {
-                    if (item.isDir) continue;
-
-                    string dir = item.path;
-                    int lastSlash = dir.LastIndexOf('/');
-                    while (lastSlash >= 0)
-                    {
-                        dir = dir.Substring(0, lastSlash);
-                        if (string.IsNullOrEmpty(dir)) break;
-
-                        string normalized = dir.TrimEnd('/');
-                        if (!inferredDirs.Add(normalized) && explicitDirs.Contains(normalized))
-                            break;
-                        lastSlash = dir.LastIndexOf('/');
-                    }
+                    idx.EntriesByPath[entryPath] = entry;
                 }
-
-                foreach (var d in explicitDirs) idx.AllDirs.Add(d);
-                foreach (var d in inferredDirs) idx.AllDirs.Add(d);
-
-                _indexCache[archive] = idx;
-                return idx;
             }
+
+            var inferredDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in idx.AllEntryPaths)
+            {
+                if (item.isDir) continue;
+
+                string dir = item.path;
+                int lastSlash = dir.LastIndexOf('/');
+                while (lastSlash >= 0)
+                {
+                    dir = dir.Substring(0, lastSlash);
+                    if (string.IsNullOrEmpty(dir)) break;
+
+                    string normalized = dir.TrimEnd('/');
+                    if (!inferredDirs.Add(normalized) && explicitDirs.Contains(normalized))
+                        break;
+                    lastSlash = dir.LastIndexOf('/');
+                }
+            }
+
+            foreach (var d in explicitDirs) idx.AllDirs.Add(d);
+            foreach (var d in inferredDirs) idx.AllDirs.Add(d);
+
+            return idx;
         }
 
         /// <summary>
@@ -635,117 +639,169 @@ namespace XFiles.FileSystem
         }
 
         /// <summary>
-        /// ZIP headers are unencrypted, so ArchiveFactory.Open succeeds even with a
-        /// wrong password. Probe the first encrypted entry (1 byte) before caching
-        /// the archive handle or remembering the password in _passwords.
+        /// Read a small encrypted entry to EOF when available so formats that verify
+        /// at EOF can reject a bad password. Limit the probe for larger entries.
         /// </summary>
-        private static void VerifyZipPasswordIfNeeded(IArchive archive, string password)
+        private static void VerifyArchivePassword(IArchive archive, ArchiveIndex index, string password)
         {
-            if (archive == null || string.IsNullOrEmpty(password)) return;
-            if (archive.Type != ArchiveType.Zip) return;
+            if (!index.HasEncryptedFiles || string.IsNullOrEmpty(password)) return;
 
-            foreach (var entry in archive.Entries)
+            const int MaxProbeBytes = 64 * 1024;
+            IArchiveEntry entry = null;
+            foreach (var candidate in index.EntriesByPath.Values)
             {
-                if (entry.IsDirectory || !entry.IsEncrypted) continue;
-                try
+                if (!candidate.IsEncrypted) continue;
+                entry = candidate;
+                // In a solid archive, probing a later file can decompress all earlier files.
+                if (archive.IsSolid || entry.Size <= MaxProbeBytes) break;
+            }
+            if (entry == null) return;
+
+            try
+            {
+                using (var es = entry.OpenEntryStream())
                 {
-                    using (var es = entry.OpenEntryStream())
+                    if (entry.Size > MaxProbeBytes)
+                        es.ReadByte();
+                    else
                     {
-                        byte[] probe = new byte[1];
-                        es.Read(probe, 0, 1);
+                        var buffer = new byte[4096];
+                        int remaining = MaxProbeBytes + 1;
+                        while (remaining > 0)
+                        {
+                            int read = es.Read(buffer, 0, Math.Min(buffer.Length, remaining));
+                            if (read == 0) break;
+                            remaining -= read;
+                        }
+                        if (remaining == 0)
+                            throw new IOException("Archive entry exceeds its declared size.");
                     }
                 }
-                catch (CryptographicException)
-                {
-                    try { archive.Dispose(); } catch { }
-                    throw;
-                }
-                catch (InvalidFormatException ex)
-                {
-                    try { archive.Dispose(); } catch { }
-                    throw new CryptographicException("Invalid ZIP password: " + ex.Message);
-                }
-                break;
+            }
+            catch (InvalidFormatException ex) when (archive.Type == ArchiveType.Zip ||
+                (archive.Type == ArchiveType.Rar && ex.Message == "file crc mismatch"))
+            {
+                throw new CryptographicException("Could not verify the archive password.");
             }
         }
 
         private static IArchive OpenArchive(Stream stream, string password)
         {
-            if (string.IsNullOrEmpty(password))
-                return ArchiveFactory.Open(stream);
-
-            var options = new ReaderOptions { Password = password };
+            var options = new ReaderOptions { Password = password, LeaveStreamOpen = false };
             return ArchiveFactory.Open(stream, options);
         }
 
         private IArchive GetOrCreateArchive(string archivePath, string password, out ArchiveOpenStatus status)
         {
             status = ArchiveOpenStatus.Ok;
+            if (TryGetCachedArchive(archivePath, ref password, out var cached))
+                return cached;
 
-            string effectivePassword = password;
+            // Win32 P/Invoke supports Xbox paths outside the app sandbox.
+            try
+            {
+                var stream = Win32FileStream.OpenRead(archivePath);
+                if (stream != null)
+                    return OpenAndCacheArchive(archivePath, stream, password, out status);
+                Log.Warn("ArchiveBrowser: file not found or unreadable: {Path}", archivePath);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("ArchiveBrowser: could not open file {Path}", archivePath, ex);
+            }
+            status = ArchiveOpenStatus.Failed;
+            return null;
+        }
+
+        private bool TryGetCachedArchive(string archivePath, ref string password, out IArchive archive)
+        {
             lock (_lock)
             {
-                if (string.IsNullOrEmpty(effectivePassword) &&
-                    _passwords.TryGetValue(archivePath, out string cached))
+                if (string.IsNullOrEmpty(password) && _passwords.TryGetValue(archivePath, out string saved))
+                    password = saved;
+                return _archiveCache.TryGetValue(CacheKey(archivePath, password), out archive);
+            }
+        }
+
+        private IArchive OpenAndCacheArchive(string archivePath, Stream stream, string password,
+            out ArchiveOpenStatus status, bool allowLockedListing = true)
+        {
+            IArchive archive = null;
+            status = ArchiveOpenStatus.Failed;
+            try
+            {
+                if (!stream.CanSeek || stream.Length == 0)
                 {
-                    effectivePassword = cached;
+                    Log.Warn("ArchiveBrowser: archive is empty or not seekable: {Path}", archivePath);
+                    return null;
                 }
 
-                string cacheKey = CacheKey(archivePath, effectivePassword);
-
-                if (_archiveCache.TryGetValue(cacheKey, out IArchive cachedArchive))
+                archive = OpenArchive(stream, password);
+                // Reading headers and verifying the password may do network I/O.
+                // Publish only a fully indexed archive, without holding the cache lock.
+                var index = BuildIndex(archive);
+                if (!allowLockedListing && index.HasEncryptedFiles && string.IsNullOrEmpty(password))
                 {
-                    return cachedArchive;
-                }
-
-                Stream stream = null;
-                try
-                {
-                    // Open via Win32 P/Invoke — System.IO.FileStream doesn't work in UWP sandbox
-                    stream = Win32FileStream.OpenRead(archivePath);
-                    if (stream == null)
-                    {
-                        Log.Warn("ArchiveBrowser: file not found or unreadable: {Path}", archivePath);
-                        status = ArchiveOpenStatus.Failed;
-                        return null;
-                    }
-
-                    // Empty/corrupt files make SharpCompress throw (NRE inside TarArchive.IsTarFile).
-                    // Guard the size up-front so an invalid zip degrades to an empty listing.
-                    if (stream.Length == 0)
-                    {
-                        stream.Dispose();
-                        Log.Warn("ArchiveBrowser: archive is empty, treating as no entries: {Path}", archivePath);
-                        status = ArchiveOpenStatus.Failed;
-                        return null;
-                    }
-
-                    // SharpCompress takes ownership of the stream (reads on demand, not all-at-once)
-                    IArchive archive = OpenArchive(stream, effectivePassword);
-                    VerifyZipPasswordIfNeeded(archive, effectivePassword);
-
-                    _archiveCache[cacheKey] = archive;
-                    if (!string.IsNullOrEmpty(effectivePassword)) _passwords[archivePath] = effectivePassword;
-                    Log.Info("ArchiveBrowser: opened archive {Path} ({Size} bytes){Pwd}",
-                        archivePath, stream.Length, string.IsNullOrEmpty(effectivePassword) ? "" : " [with password]");
-                    return archive;
-                }
-                catch (CryptographicException ex)
-                {
-                    // Wrong password or password required
                     status = ArchiveOpenStatus.PasswordRequired;
-                    Log.Dbg("ArchiveBrowser: password required or incorrect for {Path}: {Error}", archivePath, ex.Message);
-                    stream?.Dispose();
+                    Log.Dbg("ArchiveBrowser: encrypted stream requires a password for {Path}", archivePath);
                     return null;
                 }
-                catch (Exception ex)
+                VerifyArchivePassword(archive, index, password);
+                (stream as ArchiveReadBudget)?.Complete();
+                index.HasPassword = !string.IsNullOrEmpty(password);
+                string key = CacheKey(archivePath, password);
+                lock (_lock)
                 {
-                    status = ArchiveOpenStatus.Failed;
-                    Log.Warn("ArchiveBrowser: failed to open {Path}", archivePath, ex);
-                    stream?.Dispose();
-                    return null;
+                    status = ArchiveOpenStatus.Ok;
+                    if (_archiveCache.TryGetValue(key, out var existing)) return existing;
+                    _archiveCache[key] = archive;
+                    _indexCache[archive] = index;
+                    if (index.HasPassword) _passwords[archivePath] = password;
+                    var opened = archive;
+                    archive = null;
+                    stream = null;
+                    Log.Info("ArchiveBrowser: opened archive {Path} ({Count} entries)", archivePath, index.AllEntryPaths.Count);
+                    return opened;
                 }
             }
+            catch (CryptographicException)
+            {
+                status = ArchiveOpenStatus.PasswordRequired;
+                Log.Dbg("ArchiveBrowser: password required or incorrect for {Path}", archivePath);
+                return null;
+            }
+            catch (InvalidOperationException ex) when (!string.IsNullOrEmpty(password) &&
+                string.Equals(Path.GetExtension(archivePath), ".7z", StringComparison.OrdinalIgnoreCase) &&
+                ex.Message == "Decoded stream does not match expected CRC.")
+            {
+                // SharpCompress 0.34.2 reports a wrong 7z header password as a decoded CRC mismatch.
+                status = ArchiveOpenStatus.PasswordRequired;
+                Log.Dbg("ArchiveBrowser: could not decrypt 7z headers for {Path}", archivePath);
+                return null;
+            }
+            catch (InvalidFormatException ex) when (!string.IsNullOrEmpty(password) &&
+                string.Equals(Path.GetExtension(archivePath), ".rar", StringComparison.OrdinalIgnoreCase) &&
+                ex.Message == "rar header crc mismatch")
+            {
+                status = ArchiveOpenStatus.PasswordRequired;
+                Log.Dbg("ArchiveBrowser: could not decrypt RAR headers for {Path}", archivePath);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("ArchiveBrowser: failed to open {Path}", archivePath, ex);
+                return null;
+            }
+            finally
+            {
+                DisposeArchiveResource((IDisposable)archive ?? stream);
+            }
+        }
+
+        private static void DisposeArchiveResource(IDisposable resource)
+        {
+            try { resource?.Dispose(); }
+            catch (Exception ex) { Log.Warn("ArchiveBrowser: archive resource cleanup failed", ex); }
         }
 
         private static string NormalizeInternalPath(string internalPath)
