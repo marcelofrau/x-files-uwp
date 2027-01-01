@@ -1,33 +1,27 @@
-> 🔐 **Encrypted Archives, Drive Compatibility & Performance Update.** v1.8.0 adds full password-protected archive support (ZIP, 7z, RAR — browse, preview, and extract), expands Xbox external/system drive compatibility with a multi-backend filesystem layer (`FromApp` → `PlainWin32` → `WinRT` + `removableStorage`), and speeds up navigation across large folders and archives.
+> 🎮 **X-Files 2.0** brings faster browsing, smoother playback, and 10 new audio visualizers to Xbox.
 
----
+## What's new since v1.8.0
 
-## 🆕 What's new since v1.7.0
+### Playback and visuals
 
-### 🔐 Password-Protected Archives *(NEW)*
-- **Browse encrypted archives** — drill into password-protected `.zip`, `.7z`, and `.rar` files (both encrypted headers and encrypted entries) as virtual folders, locally and over network shares
-- **On-demand password prompt** — gamepad-friendly masked `PasswordBox` dialog appears automatically when an archive or entry requires a password
-- **Session password memory** — once unlocked, the password is kept in memory for the session (hashed in cache keys, never logged or written to disk) so previewing and extracting entries inside the same archive never prompts twice
-- **Extract with password** — full-archive and single-file extraction (local, SMB/FTP/SFTP/WebDAV, and Device Portal) prompt for the password on demand and retry seamlessly
+- Press **X** to move between the inline preview and fullscreen while audio or video keeps playing from the same position.
+- Next and Previous reuse the audio pipeline for quicker track changes on local drives and network shares. The player remembers your last visualizer, and the VU meter initializes on the first track.
+- Ten new visualizers, including **3DO Classic Runway** and **RealPlayer Tunnel**, plus improved bloom and trails.
+- Improved SMB video startup and streaming, especially when starting playback while the preview is still opening.
 
-### 💾 Xbox Drive Access & Multi-Backend Filesystem *(NEW)*
-- **`removableStorage` + `expandedResources` capabilities** — matches UWP homebrew emulators (XBSX2, RetroArch) so external USB drives (`E:\`, etc.) without manual `ALL APPLICATION PACKAGES` ACLs remain accessible
-- **Automatic backend fallback (`NativeFs`)** — every directory scan, drive probe, file stream, preview read, folder size scan, and file operation now tries `*FromAppW` first, falls back to direct `kernel32.dll` Win32 (`FindFirstFileExW` / `CreateFileW` under the `runFullTrust` token), and finally `Windows.Storage` (`WinRT`), caching the winning backend per volume root
-- **Per-backend drive diagnostics** — startup drive probes log the exact backend that opened each volume (or the last Win32 error code when inaccessible)
+### Browsing and setup
 
-### ⚡ Performance Improvements
-- **$O(1)$ Archive Entry Index** — `ArchiveBrowser` now builds and caches an in-memory index (`EntriesByPath`, `AllEntryPaths`, `AllDirs`) per open archive instead of rescanning `archive.Entries` on every subfolder navigation or file preview
-- **Lock-free $O(1)$ Favorites lookup** — `FavoritesManager.IsFavorite` now reads a volatile case-insensitive `HashSet<string>` instead of locking and scanning the list on every row of all three columns
-- **Single-pass refresh preview** — eliminated duplicate `UpdatePreviewColumnAsync` execution during column refresh
-- **Bounded local image/SVG preview & immediate native buffer disposal** — local image and SVG previews now enforce `FilePreviewLimits.MaxImageBytes` before reading into memory and dispose intermediate `SoftwareBitmap` buffers immediately in `finally` blocks
-- **Reduced XAML image churn** — header protocol icons and ROM system icons reuse existing `BitmapImage` instances when the URI is unchanged
+- Quicker folder navigation with smoother column transitions and subtle UI sounds.
+- A compact video Options menu for audio tracks and subtitles, new fullscreen transitions, and a redesigned About screen with project credits.
+- Keep settings and background music on an external drive with a portable profile.
+- Share network locations and selected media preferences with compatible apps such as X-Amp. Sharing requires confirmation; saved passwords are shared only when explicitly requested and approved.
+- Device Portal support can discover the XB Homebrew Vault Companion Relay on the local network.
 
----
+## Known limitations
 
-## 📦 Installation
-1. 📥 Download the zip file below (`xfiles_1.8.0.1527_x64.zip`)
-2. 📖 Follow the installation instructions in the README (Developer Mode / Device Portal sideload)
+- HDR10 video uses the native Xbox media player. When the Xbox outputs SDR, some HDR10 videos can still look washed out. HDR-to-SDR color handling is deferred to a future update.
+- The Xbox treats X-Files as a 4K media app. Launching a game closes the app, so background playback alongside games is unavailable.
 
----
+## Installation
 
-> 🕹️ Made with ❤️ for the Xbox homebrew community
+Download the x64 ZIP attached to this release and follow the Xbox Developer Mode installation instructions in the [README](https://github.com/marcelofrau/x-files-uwp#readme).

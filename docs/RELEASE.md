@@ -41,7 +41,7 @@ The tag MUST include all 4 parts: `v1.1.0.820`
 6. Package with `scripts\package.ps1 -SkipBuild` (creates MSIX + zip)
 7. Upload zip as artifact
 
-**Release job** (only on tag push):
+**Release job** (only on tag push, after both the build and unit tests succeed):
 1. Download artifact
 2. Create GitHub Release using `RELEASE-NOTES.md` as body
 3. Attach zip file (`xfiles_{version}_{platform}.zip`)
