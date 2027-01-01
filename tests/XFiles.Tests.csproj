@@ -10,6 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="SharpCompress" Version="0.34.2" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.9.0" />
     <PackageReference Include="MSTest.TestAdapter" Version="3.2.0" />
     <PackageReference Include="MSTest.TestFramework" Version="3.2.0" />
@@ -29,6 +30,7 @@
     <Compile Include="..\XFiles\Audio\FftHelper.cs" Link="Linked\Audio\FftHelper.cs" />
     <Compile Include="..\XFiles\FileSystem\EncodingDetector.cs" Link="Linked\FileSystem\EncodingDetector.cs" />
     <Compile Include="..\XFiles\FileSystem\FileEntry.cs" Link="Linked\FileSystem\FileEntry.cs" />
+    <Compile Include="..\XFiles\FileSystem\ArchiveBrowser.cs" Link="Linked\FileSystem\ArchiveBrowser.cs" />
     <Compile Include="..\XFiles\FileSystem\DirectoryEntryOrder.cs" Link="Linked\FileSystem\DirectoryEntryOrder.cs" />
     <Compile Include="..\XFiles\FileSystem\Formatting.cs" Link="Linked\FileSystem\Formatting.cs" />
     <Compile Include="..\XFiles\FileSystem\DiskSpaceGuard.cs" Link="Linked\FileSystem\DiskSpaceGuard.cs" />
@@ -53,6 +55,7 @@
     <Compile Include="..\XFiles\Metadata\MetadataCacheDb.cs" Link="Linked\Metadata\MetadataCacheDb.cs" />
     <Compile Include="..\XFiles\Settings\PortableProfile.cs" Link="Linked\Settings\PortableProfile.cs" />
     <Compile Include="..\XFiles\Services\VideoHdrDetector.cs" Link="Linked\Services\VideoHdrDetector.cs" />
+    <Compile Include="..\XFiles\Services\ProbeHelpers.cs" Link="Linked\Services\ProbeHelpers.cs" />
     <Compile Include="..\XFiles\Network\NetworkProtocol.cs" Link="Linked\Network\NetworkProtocol.cs" />
     <Compile Include="..\XFiles\Network\NetworkServerConfig.cs" Link="Linked\Network\NetworkServerConfig.cs" />
     <Compile Include="..\XFiles\Network\NetworkUrl.cs" Link="Linked\Network\NetworkUrl.cs" />

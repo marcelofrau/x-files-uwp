@@ -21,7 +21,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('status', 'logs', 'probe', 'launch', 'stop', 'uninstall', 'liberate')]
+    [ValidateSet('status', 'logs', 'probe', 'launch', 'stop', 'uninstall', 'liberate', 'screenshot')]
     [string]$Action = 'status',
     [ValidateSet('state', 'menu', 'settings', 'app-data', 'select-audio', 'play', 'fullscreen', 'next', 'previous', 'back')]
     [string]$ProbeAction = 'state',
@@ -216,6 +216,15 @@ switch ($Action) {
             throw "Launch failed: $($out.Trim())"
         }
         Write-Host "Launched: $($pkg.PackageFullName)" -ForegroundColor Green
+    }
+
+    'screenshot' {
+        if (-not $Out) { $Out = Join-Path (Join-Path $root 'logs') 'xbox-screenshot.png' }
+        $dir = Split-Path -Parent $Out
+        if ($dir) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $code = & curl.exe -s -k -w '%{http_code}' @auth -o $Out "$base/ext/screenshot?download=true&hdr=false"
+        if ($code -ne '200') { throw "Screenshot failed (HTTP $code)." }
+        Write-Host "Saved screenshot -> $Out" -ForegroundColor Green
     }
 
     'stop' {

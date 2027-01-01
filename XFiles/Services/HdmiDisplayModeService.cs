@@ -22,6 +22,8 @@ namespace XFiles.Services
 
         private HdmiDisplayModeService() { }
 
+        public bool IsHdrModeActive => _hdrModeEnabledByApp;
+
         /// <summary>
         /// Inspects the active video track of <paramref name="playbackItem"/> and switches
         /// the Xbox HDMI output into HDR10 (SMPTE 2084 / BT.2020) when HDR content is

@@ -146,17 +146,13 @@ namespace XFiles.Controls
 
             _ = _navigator.LoadRootAsync();
             RegisterInputHandlers();
-#if DEBUG
             StartProbe();
-#endif
         }
 
         private void OnUnloaded(object sender, RoutedEventArgs e)
         {
             Log.Dbg("MillerColumnsPage.OnUnloaded");
-#if DEBUG
             StopProbe();
-#endif
             _navigator.ColumnsChanged -= OnColumnsChanged;
             _navigator.PreviewChanged -= OnPreviewChanged;
             _navigator.LoadingChanged -= OnLoadingChanged;
