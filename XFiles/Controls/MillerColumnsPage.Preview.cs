@@ -221,7 +221,8 @@ namespace XFiles.Controls
                             // Remote SMB audio: stream inline into the AudioGraph player.
                             PreviewStatus.Text = _navigator.Preview.PreviewFileType;
                             PreviewMediaPanel.Visibility = Visibility.Visible;
-                            await PlayRemoteAudioInlineAsync();
+                            _inFlightRemoteTask = PlayRemoteAudioInlineAsync();
+                            await _inFlightRemoteTask;
                             break;
                         }
 
@@ -277,7 +278,8 @@ namespace XFiles.Controls
                             // Remote SMB/SFTP video: stream inline into the pane's player.
                             PreviewStatus.Text = _navigator.Preview.PreviewFileType;
                             PreviewMediaPanel.Visibility = Visibility.Visible;
-                            await PlayRemoteVideoInlineAsync();
+                            _inFlightRemoteTask = PlayRemoteVideoInlineAsync();
+                            await _inFlightRemoteTask;
                             break;
                         }
 
@@ -492,6 +494,16 @@ namespace XFiles.Controls
             }
         }
 
+        private string _inFlightRemoteShare;
+        private string _inFlightRemotePath;
+        private Task _inFlightRemoteTask;
+        private bool _pendingRemoteAutoPlay;
+
+        private bool IsInFlightRemoteMedia(string share, string path) =>
+            !string.IsNullOrEmpty(_inFlightRemotePath) &&
+            string.Equals(_inFlightRemoteShare, share, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(_inFlightRemotePath, path, StringComparison.OrdinalIgnoreCase);
+
         private bool IsRemoteMediaPreview =>
             _navigator?.Preview != null &&
             _navigator.Preview.IsNetwork &&
@@ -502,34 +514,57 @@ namespace XFiles.Controls
             int uiGen = _previewUiGen;
             var p = _navigator.Preview;
             if (p == null) return;
+            _inFlightRemoteShare = p.NetworkShareName;
+            _inFlightRemotePath = p.NetworkPath;
+            _pendingRemoteAutoPlay = false;
             MediaPreview.ShowVideoPlaceholder();
             Stream stream = null;
             try
             {
-                stream = await _navigator.OpenNetworkStreamAsync(p.NetworkLocationId, p.NetworkShareName, p.NetworkPath);
+                try
+                {
+                    stream = await _navigator.OpenNetworkStreamAsync(p.NetworkLocationId, p.NetworkShareName, p.NetworkPath);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("PlayRemoteVideoInlineAsync: failed to open stream: {Error}", ex.Message);
+                    if (uiGen == _previewUiGen) PreviewStatus.Text = "Stream unavailable — try again";
+                    return;
+                }
+                if (stream == null) return;
+                if (uiGen != _previewUiGen)
+                {
+                    try { stream.Dispose(); } catch { }
+                    return;
+                }
+                _previewNetworkLocationId = p.NetworkLocationId;
+                _previewNetworkShare = p.NetworkShareName;
+                _previewNetworkPath = p.NetworkPath;
+                Func<Stream> reopen = () => Task.Run(() =>
+                    _navigator.OpenNetworkStreamAsync(p.NetworkLocationId, p.NetworkShareName, p.NetworkPath))
+                    .GetAwaiter().GetResult();
+                MediaPreview.LoadRemoteStream(
+                    new RemoteStream(stream, reopen),
+                    MimeForRemoteFile(Path.GetExtension(p.Label ?? "")),
+                    p.NetworkShareName,
+                    p.NetworkPath);
+                if (_pendingRemoteAutoPlay)
+                {
+                    _pendingRemoteAutoPlay = false;
+                    Log.Info("PlayRemoteVideoInlineAsync: honoring queued play request for '{Name}'", p.Label);
+                    MediaPreview.TogglePlayPause();
+                    UpdateMediaPlayerFocusUI();
+                }
             }
-            catch (Exception ex)
+            finally
             {
-                Log.Warn("PlayRemoteVideoInlineAsync: failed to open stream: {Error}", ex.Message);
-                if (uiGen == _previewUiGen) PreviewStatus.Text = "Stream unavailable — try again";
-                return;
+                if (uiGen == _previewUiGen)
+                {
+                    _inFlightRemoteShare = null;
+                    _inFlightRemotePath = null;
+                    _inFlightRemoteTask = null;
+                }
             }
-            if (stream == null) return;
-            if (uiGen != _previewUiGen)
-            {
-                try { stream.Dispose(); } catch { }
-                return;
-            }
-            _previewNetworkLocationId = p.NetworkLocationId;
-            _previewNetworkShare = p.NetworkShareName;
-            _previewNetworkPath = p.NetworkPath;
-            Func<Stream> reopen = () => Task.Run(() =>
-                _navigator.OpenNetworkStreamAsync(p.NetworkLocationId, p.NetworkShareName, p.NetworkPath))
-                .GetAwaiter().GetResult();
-            MediaPreview.LoadRemoteStream(
-                new RemoteStream(stream, reopen),
-                MimeForRemoteFile(Path.GetExtension(p.Label ?? "")));
-            MediaPreview.SetNetworkContext(p.NetworkShareName, p.NetworkPath);
         }
 
         private async Task PlayRemoteAudioInlineAsync()
@@ -537,38 +572,60 @@ namespace XFiles.Controls
             int uiGen = _previewUiGen;
             var p = _navigator.Preview;
             if (p == null) return;
+            _inFlightRemoteShare = p.NetworkShareName;
+            _inFlightRemotePath = p.NetworkPath;
+            _pendingRemoteAutoPlay = false;
             Stream stream = null;
             try
             {
-                stream = await _navigator.OpenNetworkStreamAsync(p.NetworkLocationId, p.NetworkShareName, p.NetworkPath);
+                try
+                {
+                    stream = await _navigator.OpenNetworkStreamAsync(p.NetworkLocationId, p.NetworkShareName, p.NetworkPath);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("PlayRemoteAudioInlineAsync: failed to open stream: {Error}", ex.Message);
+                    if (uiGen == _previewUiGen) PreviewStatus.Text = "Stream unavailable — try again";
+                    return;
+                }
+                if (stream == null) return;
+                if (uiGen != _previewUiGen)
+                {
+                    try { stream.Dispose(); } catch { }
+                    return;
+                }
+                _previewNetworkLocationId = p.NetworkLocationId;
+                _previewNetworkShare = p.NetworkShareName;
+                _previewNetworkPath = p.NetworkPath;
+                Func<Stream> reopen = () => Task.Run(() =>
+                    _navigator.OpenNetworkStreamAsync(p.NetworkLocationId, p.NetworkShareName, p.NetworkPath))
+                    .GetAwaiter().GetResult();
+                await MediaPreview.LoadRemoteAudio(
+                    new RemoteStream(stream, reopen),
+                    MimeForRemoteFile(Path.GetExtension(p.Label ?? "")),
+                    Path.GetFileNameWithoutExtension(p.Label ?? ""),
+                    id3StreamFactory: reopen, networkShare: p.NetworkShareName, networkPath: p.NetworkPath);
+                if (uiGen != _previewUiGen) return;
+                if (_pendingRemoteAutoPlay)
+                {
+                    _pendingRemoteAutoPlay = false;
+                    Log.Info("PlayRemoteAudioInlineAsync: honoring queued play request for '{Name}'", p.Label);
+                    MediaPreview.TogglePlayPause();
+                    UpdateMediaPlayerFocusUI();
+                }
             }
-            catch (Exception ex)
+            finally
             {
-                Log.Warn("PlayRemoteAudioInlineAsync: failed to open stream: {Error}", ex.Message);
-                if (uiGen == _previewUiGen) PreviewStatus.Text = "Stream unavailable — try again";
-                return;
+                if (uiGen == _previewUiGen)
+                {
+                    _inFlightRemoteShare = null;
+                    _inFlightRemotePath = null;
+                    _inFlightRemoteTask = null;
+                }
             }
-            if (stream == null) return;
-            if (uiGen != _previewUiGen)
-            {
-                try { stream.Dispose(); } catch { }
-                return;
-            }
-            _previewNetworkLocationId = p.NetworkLocationId;
-            _previewNetworkShare = p.NetworkShareName;
-            _previewNetworkPath = p.NetworkPath;
-            Func<Stream> reopen = () => Task.Run(() =>
-                _navigator.OpenNetworkStreamAsync(p.NetworkLocationId, p.NetworkShareName, p.NetworkPath))
-                .GetAwaiter().GetResult();
-            await MediaPreview.LoadRemoteAudio(
-                new RemoteStream(stream, reopen),
-                MimeForRemoteFile(Path.GetExtension(p.Label ?? "")),
-                Path.GetFileNameWithoutExtension(p.Label ?? ""),
-                id3StreamFactory: reopen);
-            MediaPreview.SetNetworkContext(p.NetworkShareName, p.NetworkPath);
         }
 
-        private void HideAllPreviewPanels()
+        private void HideAllPreviewPanels(bool keepMedia = false)
         {
             _coverArtCts?.Cancel();
             if (_previewPanelsHidden) return;

@@ -271,7 +271,9 @@ namespace XFiles.Controls
         /// media pipeline has enough data. The caller owns the stream; it is
         /// disposed by the player when the source is replaced.
         /// </summary>
-        public void LoadRemoteStream(Windows.Storage.Streams.IRandomAccessStream stream, string mimeType)
+        public void LoadRemoteStream(
+            Windows.Storage.Streams.IRandomAccessStream stream, string mimeType,
+            string networkShare = null, string networkPath = null)
         {
             if (stream == null) return;
             Log.Dbg("MediaPreviewControl.LoadRemoteStream: enter mime={Mime} (wasPlaying={WasPlaying})", mimeType, _isPlaying);
@@ -283,6 +285,8 @@ namespace XFiles.Controls
             _isAudioMode = false;
             _chiptuneSource = null;
             _currentRemoteStream = stream as IDisposable;
+            _currentNetworkShare = networkShare;
+            _currentNetworkPath = networkPath;
             Log.Info("MediaPreviewControl: loading remote stream mime={Mime}", mimeType);
 
             _currentSourceUri = null;
@@ -1494,7 +1498,7 @@ namespace XFiles.Controls
                 if (session == null) return;
                 _videoOpened = true;
                 SetLoadingState(false);
-                Log.Verb("Media opened: {Duration} desiredPlay={Desired}", session.NaturalDuration, _desiredPlaying);
+                Log.Info("MediaPreviewControl: media opened duration={Duration} desiredPlay={Desired}", session.NaturalDuration, _desiredPlaying);
 
                 if (_pendingSeekPosition > TimeSpan.Zero)
                 {

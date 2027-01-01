@@ -121,8 +121,10 @@ namespace XFiles.Controls
 
             _activeFsVideoPlayer.MediaOpened -= OnFsVideoMediaOpened;
             _activeFsVideoPlayer.MediaEnded -= OnFsVideoMediaEnded;
+            _activeFsVideoPlayer.MediaFailed -= OnFsVideoMediaFailed;
             _activeFsVideoPlayer.MediaOpened += OnFsVideoMediaOpened;
             _activeFsVideoPlayer.MediaEnded += OnFsVideoMediaEnded;
+            _activeFsVideoPlayer.MediaFailed += OnFsVideoMediaFailed;
 
             VideoFullScreenPlayer.SetMediaPlayer(_activeFsVideoPlayer);
             _activeFsVideoPlayer.Volume = _fsVolume;
@@ -218,12 +220,14 @@ namespace XFiles.Controls
             _fsPlaybackItem = new Windows.Media.Playback.MediaPlaybackItem(mediaSource);
             player.MediaOpened -= OnFsVideoMediaOpened;
             player.MediaEnded -= OnFsVideoMediaEnded;
+            player.MediaFailed -= OnFsVideoMediaFailed;
             player.Source = _fsPlaybackItem;
             try { oldSource?.Dispose(); } catch { }
 
             VideoFullScreenPlayer.SetMediaPlayer(player);
             player.MediaOpened += OnFsVideoMediaOpened;
             player.MediaEnded += OnFsVideoMediaEnded;
+            player.MediaFailed += OnFsVideoMediaFailed;
 
             _fsPendingPosition = position;
             player.Volume = _fsVolume;
@@ -277,12 +281,14 @@ namespace XFiles.Controls
             _fsPlaybackItem = new Windows.Media.Playback.MediaPlaybackItem(mediaSource);
             player.MediaOpened -= OnFsVideoMediaOpened;
             player.MediaEnded -= OnFsVideoMediaEnded;
+            player.MediaFailed -= OnFsVideoMediaFailed;
             player.Source = _fsPlaybackItem;
             try { oldSource?.Dispose(); } catch { }
 
             VideoFullScreenPlayer.SetMediaPlayer(player);
             player.MediaOpened += OnFsVideoMediaOpened;
             player.MediaEnded += OnFsVideoMediaEnded;
+            player.MediaFailed += OnFsVideoMediaFailed;
 
             _fsPendingPosition = position;
             player.Volume = _fsVolume;
@@ -346,6 +352,7 @@ namespace XFiles.Controls
         {
             _ = Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
             {
+                Log.Info("OnFsVideoMediaOpened: duration={Duration} net={IsNet}", FsVideoSession?.NaturalDuration, _fsIsNetwork);
                 if (_fsPendingPosition > TimeSpan.Zero)
                 {
                     FsVideoSession.Position = _fsPendingPosition;
@@ -353,6 +360,21 @@ namespace XFiles.Controls
                     Log.Verb("OnFsVideoMediaOpened: restored position {Pos}", FsVideoSession.Position);
                 }
                 EnumerateAllTracks();
+            });
+        }
+
+        private async void OnFsVideoMediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
+        {
+            var error = args.Error;
+            var hresult = args.ExtendedErrorCode;
+            string message = args.ErrorMessage;
+            await Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () =>
+            {
+                Log.Warn("FsVideo: media failed error={Error} hresult={HResult} msg={Message}",
+                    error.ToString(), hresult, message);
+                _fsVideoPlaying = false;
+                FSPlayPauseIcon.Glyph = "\uE768";
+                ShowFsOsd("PLAYBACK FAILED", "ms-appx:///Assets/Views/MillerColumnsPage/osd/osd-pause-48.png");
             });
         }
 
@@ -673,6 +695,7 @@ namespace XFiles.Controls
                 player.Pause();
                 player.MediaOpened -= OnFsVideoMediaOpened;
                 player.MediaEnded -= OnFsVideoMediaEnded;
+                player.MediaFailed -= OnFsVideoMediaFailed;
                 VideoFullScreenPlayer.SetMediaPlayer(null);
             }
 
@@ -785,6 +808,7 @@ namespace XFiles.Controls
             {
                 player.MediaOpened -= OnFsVideoMediaOpened;
                 player.MediaEnded -= OnFsVideoMediaEnded;
+                player.MediaFailed -= OnFsVideoMediaFailed;
                 VideoFullScreenPlayer.SetMediaPlayer(null);
             }
 
@@ -1330,6 +1354,10 @@ namespace XFiles.Controls
                 FsVisualizerCanvas.Deactivate();
                 FsVisualizerCanvas.DetachService();
                 FsVisualizerCanvas.Visibility = Visibility.Collapsed;
+#if AUDIO_ANALYSIS
+                FsVuMeter.AttachService(AudioLevelService.Instance);
+                FsVuMeter.EnsureInitialized();
+#endif
             }
             else
             {

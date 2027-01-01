@@ -189,7 +189,7 @@ namespace XFiles.Network
                 NTStatus status = _fileStore.CreateFile(
                     out handle, out fileStatus, NormalizePath(path),
                     AccessMask.GENERIC_READ | AccessMask.SYNCHRONIZE, FileAttributes.Normal,
-                    ShareAccess.Read, CreateDisposition.FILE_OPEN,
+                    ShareAccess.Read | ShareAccess.Write | ShareAccess.Delete, CreateDisposition.FILE_OPEN,
                     CreateOptions.FILE_NON_DIRECTORY_FILE | CreateOptions.FILE_SYNCHRONOUS_IO_ALERT, null);
                 if (status != NTStatus.STATUS_SUCCESS)
                     throw ExceptionFromStatus(status, "open file");
@@ -220,7 +220,7 @@ namespace XFiles.Network
                 NTStatus status = _fileStore.CreateFile(
                     out handle, out fileStatus, NormalizePath(path),
                     AccessMask.GENERIC_READ, FileAttributes.Normal,
-                    ShareAccess.Read, CreateDisposition.FILE_OPEN,
+                    ShareAccess.Read | ShareAccess.Write | ShareAccess.Delete, CreateDisposition.FILE_OPEN,
                     CreateOptions.FILE_NON_DIRECTORY_FILE, null);
                 if (status != NTStatus.STATUS_SUCCESS)
                     throw ExceptionFromStatus(status, "open file for length");
@@ -461,13 +461,33 @@ namespace XFiles.Network
         /// </summary>
         internal T WithStoreLock<T>(Func<T> op)
         {
-            _gate.Wait();
+            if (!_gate.Wait(OperationTimeoutMs))
+            {
+                Invalidate();
+                throw new NetworkOperationException(NetworkOperationReason.TimedOut,
+                    "SMB read gate timed out");
+            }
             try
             {
                 if (_invalid || _fileStore == null)
                     throw new NetworkOperationException(NetworkOperationReason.Unreachable,
                         "Session is no longer connected");
                 return op();
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        internal bool TryWithStoreLock(int timeoutMs, Action op)
+        {
+            if (!_gate.Wait(timeoutMs)) return false;
+            try
+            {
+                if (_invalid || _fileStore == null) return false;
+                op();
+                return true;
             }
             finally
             {
@@ -582,13 +602,21 @@ namespace XFiles.Network
 
         private async Task<T> RunAsync<T>(Func<T> op, string what, CancellationToken ct, int timeoutMs = OperationTimeoutMs)
         {
+            bool entered;
             try
             {
-                await _gate.WaitAsync(ct);
+                entered = await _gate.WaitAsync(timeoutMs, ct);
             }
             catch (OperationCanceledException)
             {
                 throw new NetworkOperationException(NetworkOperationReason.Cancelled, $"Cancelled: {what}");
+            }
+
+            if (!entered)
+            {
+                Invalidate();
+                throw new NetworkOperationException(NetworkOperationReason.TimedOut,
+                    $"SMB operation timed out waiting for session: {what}");
             }
 
             try

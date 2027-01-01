@@ -717,6 +717,18 @@ namespace XFiles.Controls
         /// </summary>
         private async Task OpenRemoteFileAsync(EntryViewModel selected)
         {
+            try
+            {
+                await OpenRemoteFileCoreAsync(selected);
+            }
+            catch (Exception ex)
+            {
+                Log.Err($"OpenRemoteFile: unhandled error for '{selected?.Name}'", ex);
+            }
+        }
+
+        private async Task OpenRemoteFileCoreAsync(EntryViewModel selected)
+        {
             var current = _navigator.Current;
             if (current == null) return;
 
@@ -805,6 +817,14 @@ namespace XFiles.Controls
                 return;
             }
 
+            // A prepared preview may already have a source identity but no input node yet.
+            if (IsInFlightRemoteMedia(share, path))
+            {
+                Log.Info("OpenRemoteFile: joining in-flight preview stream for '{Name}' (auto-play on ready)", name);
+                _pendingRemoteAutoPlay = true;
+                return;
+            }
+
             // Mirror the local behavior: if this file is already loaded in the
             // inline player, A just toggles play/pause — never re-opens the stream.
             bool alreadyLoaded = MediaPreview.IsNetworkFileLoaded(share, path);
@@ -816,6 +836,10 @@ namespace XFiles.Controls
                 return;
             }
 
+            bool isAudio = FilePreviewService.IsAudioFile(ext);
+            if (isAudio) ClaimInlineAudioPreview(name, ext.TrimStart('.').ToUpperInvariant());
+            int previewGen = _previewUiGen;
+
             System.IO.Stream remoteStream = await _navigator.OpenNetworkStreamAsync(
                 current.NetworkLocationId, share, path);
             if (remoteStream == null)
@@ -823,12 +847,27 @@ namespace XFiles.Controls
                 _ = AlertDialogControl.ShowAsync("Could not open the remote file.", AlertType.Error);
                 return;
             }
+            if (isAudio && (previewGen != _previewUiGen || !ReferenceEquals(CurrentList.SelectedItem, selected)))
+            {
+                remoteStream.Dispose();
+                return;
+            }
+
+            // Re-check in case the inline preview finished loading while we awaited.
+            if (MediaPreview.IsNetworkFileLoaded(share, path))
+            {
+                try { remoteStream.Dispose(); } catch { }
+                Log.Info("OpenRemoteFile: preview loaded during open — toggling play/pause for '{Name}'", name);
+                MediaPreview.TogglePlayPause();
+                UpdateMediaPlayerFocusUI();
+                return;
+            }
 
             Func<System.IO.Stream> reopen = () =>
                 Task.Run(() => _navigator.OpenNetworkStreamAsync(current.NetworkLocationId, share, path))
                     .GetAwaiter().GetResult();
 
-            if (FilePreviewService.IsAudioFile(ext))
+            if (isAudio)
             {
                 // A on remote audio → inline preview player (same as local).
                 Log.Info("OpenRemoteFile: loading remote audio inline '{Name}'", name);
@@ -839,10 +878,7 @@ namespace XFiles.Controls
                     new RemoteStream(remoteStream, reopen),
                     MimeForRemoteFile(ext),
                     Path.GetFileNameWithoutExtension(name),
-                    id3StreamFactory: reopen);
-                MediaPreview.SetNetworkContext(share, path);
-                MediaPreview.TogglePlayPause();
-                UpdateMediaPlayerFocusUI();
+                    autoPlay: true, id3StreamFactory: reopen, networkShare: share, networkPath: path);
             }
             else
             {
@@ -863,8 +899,7 @@ namespace XFiles.Controls
                 _previewNetworkShare = share;
                 _previewNetworkPath = path;
                 MediaPreview.LoadRemoteStream(
-                    new RemoteStream(remoteStream, reopen), MimeForRemoteFile(ext));
-                MediaPreview.SetNetworkContext(share, path);
+                    new RemoteStream(remoteStream, reopen), MimeForRemoteFile(ext), share, path);
                 MediaPreview.TogglePlayPause();
                 UpdateMediaPlayerFocusUI();
             }
@@ -963,6 +998,11 @@ namespace XFiles.Controls
                 }
 
                 string title = System.IO.Path.GetFileNameWithoutExtension(name);
+                if (IsInFlightRemoteMedia(share, path) && _inFlightRemoteTask != null)
+                {
+                    Log.Info("OpenRemoteFullscreen: waiting for in-flight preview stream '{Name}' for zero-reconnect handoff", name);
+                    try { await _inFlightRemoteTask; } catch { }
+                }
                 if (FilePreviewService.IsVideoFile(ext) && MediaPreview.CanHandoffNetworkVideo(share, path))
                 {
                     ShowVideoFullscreenHandoff(null, current.NetworkLocationId, share, path);

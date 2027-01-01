@@ -24,6 +24,7 @@ namespace XFiles.Controls
         private AudioLevelService _service;
         private DispatcherTimer _renderTimer;
         private bool _initialized;
+        private bool _anyBarLit;
         private int _renderTickLogCounter;
         private readonly double[] _segmentYPositions = new double[SegmentsPerBar];
         private readonly float[] _prevLevels = new float[BarCount];
@@ -49,8 +50,15 @@ namespace XFiles.Controls
         {
             Log.Info("VuMeterBar: AttachService called, initialized={Init}", _initialized);
             _service = service;
-            if (_initialized && _service != null)
+            if (_service != null)
+            {
+                if (!_initialized || BarsContainer.Children.Count != BarCount)
+                {
+                    BuildBars();
+                    _initialized = true;
+                }
                 StartRendering();
+            }
         }
 
         public void DetachService()
@@ -79,10 +87,13 @@ namespace XFiles.Controls
 
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
-            Log.Info("VuMeterBar: OnLoaded — building bars");
-            BuildBars();
-            _initialized = true;
-            Log.Dbg("VuMeterBar: bars built, service attached={HasService}", _service != null);
+            if (!_initialized || BarsContainer.Children.Count != BarCount)
+            {
+                Log.Info("VuMeterBar: OnLoaded — building bars");
+                BuildBars();
+                _initialized = true;
+            }
+            Log.Dbg("VuMeterBar: OnLoaded, service attached={HasService}", _service != null);
             if (_service != null)
                 StartRendering();
         }
@@ -107,6 +118,12 @@ namespace XFiles.Controls
         {
             BarsContainer.ColumnDefinitions.Clear();
             BarsContainer.Children.Clear();
+            Array.Clear(_prevLevels, 0, _prevLevels.Length);
+            Array.Clear(_prevPeaks, 0, _prevPeaks.Length);
+            Array.Clear(_prevLitSegments, 0, _prevLitSegments.Length);
+            Array.Clear(_prevPeakY, 0, _prevPeakY.Length);
+            Array.Clear(_prevPeakOpacity, 0, _prevPeakOpacity.Length);
+            _anyBarLit = false;
 
             for (int b = 0; b < BarCount; b++)
             {
@@ -183,7 +200,7 @@ namespace XFiles.Controls
         {
             if (_service == null || !_service.IsAnalyzing)
             {
-                if (_prevLitSegments[0] != 0 || _prevPeaks[0] != 0f)
+                if (_anyBarLit)
                     ResetAllBars();
                 return;
             }
@@ -214,6 +231,7 @@ namespace XFiles.Controls
 
                 _prevLitSegments[b] = litSegments;
                 _prevPeaks[b] = peak;
+                if (litSegments > 0 || peak > 0.01f) _anyBarLit = true;
 
                 for (int s = 0; s < SegmentsPerBar; s++)
                 {
@@ -274,6 +292,7 @@ namespace XFiles.Controls
 
         private void ResetAllBars()
         {
+            _anyBarLit = false;
             if (!_initialized) return;
 
             for (int b = 0; b < BarCount; b++)
